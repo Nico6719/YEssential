@@ -13,7 +13,9 @@
       "legacyscriptengine",
       "essential",
       "tool",
-      "lse"
+      "lse",
+      "economy",
+      "transportation"
     ],
     "avatar_url": "https://zh.minecraft.wiki/images/thumb/Bookshelf_JE4_BE2.png/150px-Bookshelf_JE4_BE2.png"
   },
