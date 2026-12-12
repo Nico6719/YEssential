@@ -744,7 +744,7 @@ class AsyncUpdateChecker {
         
         try {
             const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-            const backupDir = pluginpath + `./backups/backup_${timestamp}/`;
+            const backupDir = pluginpath + `./backups/plugin/backup_${timestamp}/`;
             
             randomGradientLog(lang.get("Upd.backup.now"));
             
@@ -773,15 +773,9 @@ class AsyncUpdateChecker {
                         File.createDir(targetDir);
                     }
                     
-                    // 读取并写入文件
-                    const content = File.readFrom(sourcePath);
-                    if (content !== null) {
-                        File.writeTo(backupPath, content);
-                        randomGradientLog(`备份文件: ${file.path}`);
-                    } else {
-                        failedCount++;
-                        logWarn(lang.get("Upd.backup.readfail").replace("${path}", file.path));
-                    }
+                    // 文本读取遇到 0x1A 会提前结束，插件资源必须按原始字节复制。
+                    WriteBackStore.copyChecked(sourcePath, backupPath);
+                    randomGradientLog(`备份文件: ${file.path}`);
                 } catch (error) {
                     failedCount++;
                     logWarn(`备份 ${file.path} 失败: ${error.message}`);
@@ -818,6 +812,7 @@ class AsyncUpdateChecker {
 
         try {
             logWarn(lang.get("Upd.fail.backing"));
+            let failed = false;
             
             for (const file of config.files) {
                 const backupPath = this._lastBackupPath + file.path;
@@ -826,20 +821,27 @@ class AsyncUpdateChecker {
                 try {
                     // 检查备份文件是否存在
                     if (!File.exists(backupPath)) {
+                        failed = true;
                         logWarn(`备份文件不存在: ${file.path}`);
                         continue;
                     }
                     
-                    const content = File.readFrom(backupPath);
-                    if (content !== null) {
-                        File.writeTo(targetPath, content);
-                        randomGradientLog(`恢复文件: ${file.path}`);
+                    const tmp = targetPath + ".restore-" + Date.now() + ".tmp";
+                    if (File.exists(tmp)) throw new Error(tmp);
+                    try {
+                        WriteBackStore.copyChecked(backupPath, tmp);
+                        if (!File.rename(tmp, targetPath)) throw new Error(targetPath);
+                    } finally {
+                        if (File.exists(tmp)) File.delete(tmp);
                     }
+                    randomGradientLog(`恢复文件: ${file.path}`);
                 } catch (error) {
+                    failed = true;
                     logError(`恢复 ${file.path} 失败: ${error.message}`);
                 }
             }
             
+            if (failed) return false;
             colorLog("yellow", lang.get("Upd.back.success"));
             return true;
         } catch (error) {
@@ -888,14 +890,17 @@ class AsyncUpdateChecker {
      */
     static async cleanOldBackups(keepCount = 5) {
         try {
-            const backupDir = pluginpath + './backups/';
+            const backupDir = pluginpath + './backups/plugin/';
             
             // 检查备份目录是否存在
             if (!File.exists(backupDir)) {
                 return;
             }
             
-            const backups = File.getFilesList(backupDir);
+            // 仅清理自动更新生成的插件副本，旧目录和玩家数据保留原位。
+            const backups = File.getFilesList(backupDir)?.filter(name =>
+                /^backup_\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(name)
+            );
             if (!backups || backups.length <= keepCount) {
                 return;
             }

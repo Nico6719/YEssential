@@ -56,8 +56,6 @@ class MenuConfigManager {
     getScore()            { return this.get().score; }
     getItems()            { return this.get().items || []; }
     getMain()             { return this.get().main; }
-    getShield()           { return this.get().shield || []; }
-    getItemsTriggerMode() { return this.get().itemsTriggerMode; }
     getUseDogeUI()        { return this.get().UseDogeUI === 1; }
 
     validate() {
@@ -129,17 +127,6 @@ const _menuDataCache = Object.create(null);  // { fileName: { data, expiry } }
 const MENU_CACHE_TTL = 2000;
 
 class MenuDataManager {
-    static getDefaultMainMenu() {
-        return {
-            title: "服务器菜单", content: "选择:",
-            buttons: [
-                { images: true,  image: "textures/items/apple", money: 0, text: "获取一个苹果", command: "give @s apple", type: "comm" },
-                { images: false, image: "textures/items/apple", money: 0, text: "发送一句你好",  command: "msg @a 你好",   type: "comm" },
-                { images: false, image: "textures/items/apple", money: 0, text: "管理员菜单",   command: "admin",        type: "form", oplist: [] }
-            ]
-        };
-    }
-
     static getDefaultAdminMenu() {
         return {
             title: "管理员菜单", content: "选择:",

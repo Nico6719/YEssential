@@ -14,6 +14,106 @@
         if (File.rename(tmp, path) !== true) throw new Error("快照替换失败: " + path);
     }
 
+    // 只有首次载入带旧数据的版本，或版本变化时执行。不要把快照放入 data 或代码备份目录。
+    function backupMessage(key) {
+        const text = CachePool.lang(key);
+        return text && text !== key ? text : (globalThis.defaultLangContent?.[key] || key);
+    }
+
+    // File.copy 是原生文件复制。按块复核二进制内容，避免把大流水文件整体读入 JS。
+    function copyChecked(src, dst) {
+        const size = File.getFileSize(src);
+        if (!Number.isSafeInteger(size) || size < 0 || !File.copy(src, dst) ||
+            !File.exists(dst) || File.getFileSize(dst) !== size) throw new Error(src);
+        if (!size) return;
+        const a = File.open(src, File.ReadMode, true);
+        try {
+            const b = File.open(dst, File.ReadMode, true);
+            try {
+                for (let left = size; left > 0;) {
+                    const n = Math.min(left, 512 * 1024);
+                    const x = a.readSync(n), y = b.readSync(n);
+                    const digest = data.toSHA1(x);
+                    if (x.byteLength !== n || y.byteLength !== n ||
+                        !digest || digest !== data.toSHA1(y)) throw new Error(src);
+                    left -= n;
+                }
+                if (File.getFileSize(src) !== size) throw new Error(src);
+            } finally { b.close(); }
+        } finally { a.close(); }
+    }
+
+    function copyTree(src, dst, depth = 0) {
+        if (depth > 64 || !File.createDir(dst)) throw new Error(dst);
+        const names = File.getFilesList(src);
+        if (!Array.isArray(names)) throw new Error(src);
+        for (const name of names) {
+            const from = src + "/" + name, to = dst + "/" + name;
+            if (File.checkIsDir(from)) copyTree(from, to, depth + 1);
+            else copyChecked(from, to);
+        }
+    }
+
+    // 仅对已校验的独立副本异步压缩。进程失败、插件卸载或未收到回调时保留目录。
+    function compressSnapshot(folder) {
+        const pending = folder + ".partial.7z", archive = folder + ".7z";
+        const fallback = () => logWarn(backupMessage("backup.data.folder") + folder);
+        function run(args, done) {
+            const started = system.newProcess('".\\7za.exe" ' + args + ' -bso0 -bse0 -bsp0', code => {
+                if (code !== 0) return fallback();
+                try { done(); } catch (e) { fallback(); }
+            });
+            if (!started) fallback();
+        }
+        try {
+            if (!File.exists("./7za.exe") || File.checkIsDir("./7za.exe")) return;
+            if (/["\r\n]/.test(folder)) return fallback();
+            // 路径中的 /./ 让 7za 从 data 开始保存相对路径，不把整段服务端目录写进压缩包。
+            run('a -t7z -mx=1 -mmt=2 "' + pending + '" "' + folder + '/./data"', () => {
+                if (!File.exists(pending) || File.getFileSize(pending) <= 0) return fallback();
+                run('t -t7z "' + pending + '"', () => {
+                    if (File.exists(archive) || !File.rename(pending, archive)) return fallback();
+                    logInfo(backupMessage("backup.data.archive") + archive);
+                    // 只删本次新建的快照目录，绝不对源 data 执行删除。
+                    if (!File.delete(folder)) fallback();
+                });
+            });
+        } catch (e) { fallback(); }
+    }
+
+    function backupOnUpgrade(root, version) {
+        const marker = root + "Config/data-version.json";
+        const source = root + "data";
+        try {
+            if (File.exists(marker)) {
+                let previous;
+                try { previous = JSON.parse(File.readFrom(marker)); } catch (_) { /* 缺失或损坏按首次升级处理 */ }
+                if (previous?.version === version) return;
+            }
+            let folder;
+            if (File.exists(source)) {
+                const names = File.getFilesList(source);
+                if (!Array.isArray(names)) throw new Error(source);
+                if (names.length) {
+                    const base = root + "backups/data/" + Date.now() + "_v" + version;
+                    const partial = base + ".partial";
+                    if ([base, partial, base + ".partial.7z", base + ".7z"].some(p => File.exists(p)))
+                        throw new Error(base);
+                    copyTree(source, partial + "/data");
+                    if (!File.rename(partial, base)) throw new Error(base);
+                    folder = base;
+                    logInfo(backupMessage("backup.data.saved") + folder);
+                }
+            }
+            // 首装无数据也记录版本，避免下次正常重启误判为升级。
+            writeSnapshot(marker, { version });
+            // LSE 仅在服务端运行后派发 newProcess 回调；复制已完成，等游戏刻开始再压缩。
+            if (folder) setTimeout(() => compressSnapshot(folder), 1000);
+        } catch (e) {
+            throw new Error(backupMessage("backup.data.failed") + (e.message || e));
+        }
+    }
+
     const FLUSH_INTERVAL = 30000;
 
     class Store {
@@ -142,6 +242,8 @@
 
     const WriteBackStore = {
         writeSnapshot,
+        backupOnUpgrade,
+        copyChecked,
         _stores: new Map(),
 
         create(jcf, name) {

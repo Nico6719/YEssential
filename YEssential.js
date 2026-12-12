@@ -10,7 +10,7 @@ Copyright (C) 2026 Nico6719
 发布渠道：GitHub / MineBBS / KlpBBS
 许可证全文：https://www.gnu.org/licenses/agpl-3.0.html
 ----------------------------------*/
-// 已修改：v2.13.8 经济结算、身份迁移与性能优化。
+// 已修改：v2.13.9 升级前备份 data。
 // LiteLoader-AIDS automatic generated
 /// <reference path="c:\Users\Admin/dts/helperlib/src/index.d.ts"/> 
 const _modsRoot = String((typeof ll !== "undefined" && ll.pluginsRoot) ? ll.pluginsRoot : "./plugins")
@@ -22,7 +22,7 @@ const pluginpath = _modsRoot + "/YEssential/";
 const datapath = _modsRoot + "/YEssential/data/";
 const NAME = `YEssential`;
 const PluginInfo =`基岩版多功能基础插件`;
-const version = "2.13.8";
+const version = "2.13.9";
 const regversion = version.split(".").map(Number);
 const info = "§l§d[-YEST-] §r§l> ";
 const offlineMoneyPath = datapath+"/Money/offlineMoney.json";
@@ -118,6 +118,34 @@ function randomGradientLog(text) {
 })();
 globalThis.randomGradientLog = randomGradientLog;
 
+// 预初始化 I18n 前提供共享文件工具，保留原有全局接口。
+class AsyncFileManager {
+    static readFile(path, defaultContent = '{}') {
+        try {
+            if (!file.exists(path)) {
+                file.writeTo(path, defaultContent);
+                return JSON.parse(defaultContent);
+            }
+            const content = file.readFrom(path);
+            return JSON.parse(content || defaultContent);
+        } catch (e) {
+            logger.error(`读取文件失败: ${path}`, e);
+            return JSON.parse(defaultContent);
+        }
+    }
+
+    static writeFile(path, data) {
+        try {
+            const content = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+            file.writeTo(path, content);
+            return true;
+        } catch (e) {
+            logger.error(`写入文件失败: ${path}`, e);
+            return false;
+        }
+    }
+}
+
 // ── 核心配置文件初始化 ──
 let lang = new JsonConfigFile(langFilePath, JSON.stringify({}));
 let conf = new JsonConfigFile(pluginpath +"/Config/config.json",JSON.stringify({}));
@@ -128,7 +156,8 @@ let homedata, warpdata;
     try {
         // 暴露基础变量给 require 沙箱
         Object.assign(globalThis, {
-            pluginpath, datapath, conf, lang, info, version, NAME, homedata, warpdata,langFilePath,YEST_LangDir,
+            pluginpath, datapath, conf, lang, info, version, NAME, homedata, warpdata, langFilePath, YEST_LangDir,
+            AsyncFileManager,
         });
         
         // ConfigManager 最先跑，确保 conf 文件在 CachePool 读取前已初始化完毕
@@ -137,10 +166,12 @@ let homedata, warpdata;
         require(pluginpath + "modules/CachePool.js");
         require(pluginpath + "modules/WriteBackStore.js");
         
+        // 旧版更新器只备份代码。先保护升级前的 data，再打开任何玩家存储。
+        WriteBackStore.backupOnUpgrade(pluginpath, version);
         globalThis.homeStore = homedata = WriteBackStore.create(datapath + "homedata.json", "home");
         globalThis.warpStore = warpdata = WriteBackStore.create(datapath + "warpdata.json", "warp");
     } catch (e) {
-        logError("[YEssential] 预初始化失败: " + (e.message || e));
+        logError("预初始化失败: " + (e.message || e));
         throw e;
     }
 })();
@@ -176,35 +207,6 @@ let transdimid = {
     2:"末地"
 }
 
-// 文件操作工具类
-class AsyncFileManager {
-    static readFile(path, defaultContent = '{}') {
-        try {
-            if (!file.exists(path)) {
-                file.writeTo(path, defaultContent);
-                return JSON.parse(defaultContent);
-            }
-            const content = file.readFrom(path);
-            return JSON.parse(content || defaultContent);
-        } catch (e) {
-            logger.error(`读取文件失败: ${path}`, e);
-            return JSON.parse(defaultContent);
-        }
-    }
-
-    static writeFile(path, data) {
-        try {
-            const content = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
-            file.writeTo(path, content);
-            return true;
-        } catch (e) {
-            logger.error(`写入文件失败: ${path}`, e);
-            return false;
-        }
-    }
-}
-
-
 // ── Economy 统一读取层（兼容旧config和新Economy块）─────────
 // v2.10.5: 改为缓存模式，避免每次 getter 都重读配置文件
 // 调用 economyCfg.refresh() 可在 reload 后刷新缓存
@@ -226,19 +228,6 @@ const economyCfg = (() => {
         get coinName()   { return (_cache || (_cache = _load())).coinName; },
     };
 })();
-
-let modulelist = new JsonConfigFile(pluginpath +"/modules/modulelist.json",JSON.stringify({
-  "modules": [
-    {
-      "path": "ConfigManager.js",
-      "name": "ConfigManager"
-    },
-    {
-      "path": "AsyncUpdateChecker.js",
-      "name": "AsyncUpdateChecker"
-    }
-  ]
-}));
 
 let rtpdata = new JsonConfigFile(datapath +"/RTPData/Rtpdata.json",JSON.stringify({}));
   
@@ -313,8 +302,6 @@ Object.assign(globalThis, {
     // 渐变日志工具（function 声明虽然会提升，但 GLOBAL_C1/C2 是 const，
     // 显式挂载确保 require() 沙箱内也能访问）
     globalLerpColor, randomGradientLog,
-    // 文件工具（I18n.js 的 mergeLangFiles 需要）
-    AsyncFileManager,
     // ── 工具函数（均为 function 声明，JS 引擎会提升，可安全放此处）──
     // Fcam.js 费用检查（根因：此函数未暴露导致 "smartMoneyCheck is not defined"）
     smartMoneyCheck,
@@ -363,7 +350,6 @@ Object.assign(globalThis, {
    */
   function initModules() {
 
-    var loadedCount  = 0;
     var failedCount  = 0;
     var currentIndex = 0;
 
@@ -426,19 +412,8 @@ Object.assign(globalThis, {
 
         if (typeof module.init === "function") {
           module.init();
-          loadedCount++;
-        }
-        else if (typeof module.initializeConfig === "function") {
+        } else if (typeof module.initializeConfig === "function") {
           module.initializeConfig();
-          loadedCount++;
-        }
-        else if (module.ConfigManager && typeof module.init === "function") {
-          logInfo("执行模块初始化: " + moduleInfo.name + ".init()");
-          module.init();
-          loadedCount++;
-        }
-        else {
-          loadedCount++;
         }
 
       } catch (err) {
@@ -2422,19 +2397,6 @@ deathlistcmd.setCallback((cmd, ori, out, res) => {
     });
 })
 deathlistcmd.setup()
-
-// 添加清理死亡点数据的函数
-function clearDeathPoints(playerName) {
-    if (deathPoints[playerName]) {
-        delete deathPoints[playerName];
-    }
-}
-
-// 获取玩家死亡点列表的函数
-function getPlayerDeathPoints(playerName) {
-    return deathPoints[playerName] || [];
-}
-
 
 // ======================
 // Tpa指令

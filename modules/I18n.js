@@ -5,7 +5,12 @@
 // ============================================================
 
 // ── 默认语言内容（中文简体）──────────────────────────────────
+const AsyncFileManager = globalThis.AsyncFileManager;
 const defaultLangContent = {
+    "backup.data.saved": "已保存升级前的 data 目录: ",
+    "backup.data.archive": "已压缩并校验升级前的 data 备份: ",
+    "backup.data.folder": "压缩未完成，保留 data 备份目录: ",
+    "backup.data.failed": "升级前的数据备份或校验失败，已停止插件初始化: ",
     "gui.insufficient.money.title": "§c余额不足",
     "gui.insufficient.money.content": "§f操作失败！\n您的余额不足以支付 §e${cost} ${coin}§f。\n请检查您的账户余额。",
     "gui.button.confirm": "确定",
@@ -547,32 +552,6 @@ class AsyncLanguageManager {
             }
         } catch (error) {
             logger.error("合并语言文件时出错: " + error.message);
-        }
-    }
-}
-class AsyncFileManager {
-    static readFile(path, defaultContent = '{}') {
-        try {
-            if (!file.exists(path)) {
-                file.writeTo(path, defaultContent);
-                return JSON.parse(defaultContent);
-            }
-            const content = file.readFrom(path);
-            return JSON.parse(content || defaultContent);
-        } catch (e) {
-            logger.error(`读取文件失败: ${path}`, e);
-            return JSON.parse(defaultContent);
-        }
-    }
-
-    static writeFile(path, data) {
-        try {
-            const content = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
-            file.writeTo(path, content);
-            return true;
-        } catch (e) {
-            logger.error(`写入文件失败: ${path}`, e);
-            return false;
         }
     }
 }
