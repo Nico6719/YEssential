@@ -12,10 +12,12 @@
 const NOTICE_DIR  = pluginpath + "data/NoticeSettingsData/";
 const NOTICE_FILE = NOTICE_DIR + "notice.txt";
 const NOTICE_BAK  = NOTICE_DIR + "notice.txt.bak";
-// _getNoticeSettingFile() 延迟到函数内获取，确保 datapath 已由 globalThis 注入
-
-function _getNoticeSettingFile() {
-    return datapath + "/NoticeSettingsData/playersettingdata.json";
+// 公告更新只重置已绑定账号的偏好，未确认归属的名字记录原地保留。
+function resetBoundNoticeSettings() {
+    noticeconf.forEachEntry((value, key) => {
+        if (PlayerIdentity.isKey(key)) noticeconf.delete(key);
+    });
+    noticeconf.flush();
 }
 
 module.exports = {
@@ -47,7 +49,7 @@ function _checkNoticeUpdateFlag() {
     const noticeCfg = CachePool.conf("Notice");
     if (!noticeCfg || noticeCfg.IsUpdate != 1) return;
 
-    File.delete(_getNoticeSettingFile());
+    resetBoundNoticeSettings();
     randomGradientLog(CachePool.lang("notice.is.changed"));
     noticeCfg.IsUpdate = false;
     conf.set("Notice", noticeCfg);
@@ -69,8 +71,9 @@ function _registerNoticeCmd() {
 
         // noticeconf 可能是 WriteBackStore.Store（无 .init 方法）或原始 JsonConfigFile
         // 统一用 has + set 实现「不存在时写入默认值」的语义
-        if (!noticeconf.has(String(pl.realName))) {
-            noticeconf.set(String(pl.realName), 0);
+        const owner = PlayerIdentity.key(pl);
+        if (owner && !noticeconf.has(owner)) {
+            noticeconf.set(owner, 0);
         }
 
         // 若公告文件不存在，自动创建
@@ -88,15 +91,15 @@ function _registerNoticeCmd() {
             if (line.trim() !== "") fm.addLabel(line);
         });
 
-        fm.addSwitch(
+        if (owner) fm.addSwitch(
             CachePool.lang("notice.dont.showagain"),
-            noticeconf.get(String(pl.realName)) != 0
+            noticeconf.get(owner) != 0
         );
 
         pl.sendForm(fm, (plr, data) => {
-            if (data == null) return;
+            if (data == null || !owner || PlayerIdentity.key(plr) !== owner) return;
             noticeconf.set(
-                String(plr.realName),
+                owner,
                 data[data.length - 1] == 1 ? 1 : 0
             );
         });
@@ -167,7 +170,7 @@ function _registerNoticeSetCmd() {
                         // 保存新公告并重置阅读记录
                         file.writeTo(NOTICE_FILE, newContent);
                         plr.tell(info + CachePool.lang("notice.save.ok"));
-                        File.delete(_getNoticeSettingFile());
+                        resetBoundNoticeSettings();
                         randomGradientLog(CachePool.lang("notice.is.changed"));
                         // 重置更新标记
                         const noticeObj = CachePool.conf("Notice");
@@ -208,7 +211,8 @@ function _registerJoinListener() {
 
         setTimeout(() => {
             if (!mc.getPlayer(pl.realName)) return;
-            if (noticeconf.get(String(pl.realName)) == 1) return;
+            const owner = PlayerIdentity.key(pl);
+            if (owner && noticeconf.get(owner) == 1) return;
             pl.runcmd("notice");
         }, 1000);
     });

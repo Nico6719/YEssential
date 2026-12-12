@@ -31,19 +31,28 @@ module.exports = {
         const _dp      = globalThis.datapath;
         const _eco     = globalThis.economyCfg;
         const _Economy = globalThis.Economy;
-        const _Notify  = globalThis.EconomyNotify; // 离线消息队列
+        const guard = globalThis.Settlement;
+        const identity = globalThis.PlayerIdentity;
+        function claimed(p, player) {
+            return !!p.recipientKeys?.includes(identity.key(player));
+        }
+        function matches(p, player) {
+            if (!identity.isKey(p.senderKey) || p.recipients.some((_, i) => !identity.isKey(p.recipientKeys?.[i]))) return false;
+            return p.targetType !== "specific" || (identity.isKey(p.targetKey) && p.targetKey === identity.key(player));
+        }
+        function senderOnline(packet) {
+            if (!identity.isKey(packet.senderKey)) return null;
+            const pl = mc.getPlayer(packet.senderKey.slice(5));
+            return pl && identity.key(pl) === packet.senderKey ? pl : null;
+        }
+
+        const failure = () => _info + L("money.settlement.failed", "§c未能确认结算，请联系管理员核对后再试。");
 
         function L(key, fallback) {
             const v = _lang.get(key);
             return (v && v !== key) ? v : (fallback || key);
         }
 
-        const Money = {
-            get:        pl         => _Economy.get(pl),
-            add:        (pl, n)    => _Economy.execute(pl,   "add",    n, "红包"),
-            reduce:     (pl, n)    => _Economy.execute(pl,   "reduce", n, "红包"),
-            addOffline: (name, n)  => _Economy.execute(name, "add",    n, "红包"),
-        };
 
         // ════════════════════════════════════════════════════════
         // 数据层
@@ -53,70 +62,40 @@ module.exports = {
             data: { nextId: 1, packets: {} },
 
             load() {
+                if (!File.exists(this.path)) return true;
                 try {
-                    const raw = file.readFrom(this.path);
-                    if (raw) this.data = JSON.parse(raw);
-                    if (!this.data.packets) this.data.packets = {};
-                    if (!this.data.nextId)  this.data.nextId  = 1;
+                    const data = JSON.parse(File.readFrom(this.path));
+                    if (!data || !data.packets || typeof data.packets !== "object" ||
+                        Array.isArray(data.packets) || !Number.isSafeInteger(data.nextId) ||
+                        data.nextId < 1) throw new Error("红包数据格式错误");
+                    for (const [key, p] of Object.entries(data.packets)) {
+                        if (!p || String(p.id) !== key || !Number.isSafeInteger(p.id) ||
+                            p.id >= data.nextId || !Array.isArray(p.recipients) ||
+                            !Number.isSafeInteger(p.remaining) || !Number.isSafeInteger(p.remainingAmount) ||
+                            p.remainingAmount < 0 || !Number.isFinite(p.expireAt) || !p.sender)
+                            throw new Error("红包记录无效: " + key);
+                    }
+                    this.data = data;
+                    return true;
                 } catch (e) {
-                    logError("[红包] 数据加载失败: " + e);
+                    logError("[Redpacket] 加载失败，暂停红包结算: " + e.message);
+                    return false;
                 }
             },
-
-            // [perf-fix] 防抖写盘：同一时刻的多次修改（setPacket / nextId 等）
-            // 合并为一次文件写入；卸载/重载时由 flush() 兜底落盘。
-            // 注意：QuickJS 版 LSE 没有 clearTimeout，所以用序号让已安排的回调作废。
-            _dirty: false,
-            _saveSeq: 0,
-            _savePending: false,
-            save() {
-                this._dirty = true;
-                if (this._savePending) return;
-                this._savePending = true;
-                const seq = this._saveSeq;
-                setTimeout(() => {
-                    if (seq !== this._saveSeq) return;   // 已被 flush() 作废
-                    this._savePending = false;
-                    this.flush();
-                }, 500);
+            // 只提交新快照；失败时内存和磁盘都保留原记录。
+            commit(id, packet, nextId = this.data.nextId) {
+                const packets = { ...this.data.packets };
+                if (packet) packets[id] = packet;
+                else delete packets[id];
+                const next = { ...this.data, packets, nextId };
+                WriteBackStore.writeSnapshot(this.path, next);
+                this.data = next;
             },
-            flush() {
-                this._saveSeq++;            // 作废尚未触发的定时回调
-                this._savePending = false;
-                if (!this._dirty) return;
-                try {
-                    file.writeTo(this.path, JSON.stringify(this.data, null, 2));
-                    this._dirty = false;
-                } catch (e) {
-                    logError("[红包] 数据保存失败: " + e);
-                }
-            },
-
-            getPacket(id)         { return this.data.packets[id]; },
-            setPacket(id, packet) { this.data.packets[id] = packet; this.save(); },
-            delPacket(id)         { delete this.data.packets[id];   this.save(); },
-            allPackets()          { return this.data.packets; },
-
-            nextId() {
-                const id = this.data.nextId;
-                this.data.nextId++;
-                this.save();
-                return id;
-            }
+            allPackets() { return this.data.packets; }
         };
-
-        DB.load();
         globalThis.redpacketData = DB;
+        if (!DB.load()) return;
 
-        // ── 过期队列（启动时从文件恢复） ────────────────────────
-        const expiryQueue = [];
-        Object.values(DB.allPackets()).forEach(p => {
-            if (p.remaining > 0)
-                expiryQueue.push({ id: p.id, expireAt: p.expireAt });
-        });
-        expiryQueue.sort((a, b) => a.expireAt - b.expireAt);
-
-        let sending = false;
 
         // ════════════════════════════════════════════════════════
         // 随机金额（二倍均值法）
@@ -133,19 +112,23 @@ module.exports = {
         // 过期/退款处理
         // ════════════════════════════════════════════════════════
         function expirePacket(packet) {
-            if (!packet) return;
-
-            if (packet.remainingAmount > 0) {
-                const refund    = packet.remainingAmount;
-                const refundMsg = _Notify.fmt.system("add", refund, _eco.coinName,
-                    L("rp.expired.reason", `红包 #${packet.id} 过期退还`)
-                        .replace("${id}", packet.id));
-                // _Notify.send 自动处理在线直发 / 离线入队，退款走 Economy 离线队列
-                _Notify.send(packet.sender, refundMsg);
-                Money.addOffline(packet.sender, refund);
-            }
-
-            DB.delPacket(packet.id);
+            if (!packet || !identity.isKey(packet.senderKey) || DB.allPackets()[packet.id] !== packet) return false;
+            const refund = packet.remainingAmount;
+            const name = packet.sender;
+            const reason = L("rp.expired.reason", "红包 #${id} 过期退还").replace("${id}", packet.id);
+            return guard.run(["rp:" + packet.id, "player:" + name, "player:" + (packet.senderKey || name)], "红包退款",
+                { id: packet.id, name, refund }, () => {
+                    if (refund > 0) {
+                        const player = senderOnline(packet);
+                        const ok = player
+                            ? _Economy.execute(player, "add", refund, reason)
+                            : globalThis.OfflineMoneyCache.add(name, "add", refund,
+                                globalThis.EconomyNotify.fmt.system("add", refund, _eco.coinName, reason), packet.senderKey);
+                        if (!ok) return false;
+                    }
+                    DB.commit(packet.id, null);
+                    return true;
+                });
         }
 
         // ════════════════════════════════════════════════════════
@@ -165,10 +148,7 @@ module.exports = {
             const cfg = _conf.get("RedPacket");
             if (!cfg || !cfg.EnabledModule)
                 return pl.tell(_info + L("module.no.Enabled", "该模块未启用"));
-            if (sending)
-                return pl.tell(_info + L("rp.send.duplicate", "发送中，请稍候"));
-            if (typeof amount !== "number" || typeof count !== "number" ||
-                isNaN(amount) || isNaN(count))
+            if (!Number.isSafeInteger(amount) || !Number.isSafeInteger(count))
                 return pl.tell(_info + L("rp.send.param.error", "参数必须为数字"));
 
             const { maxAmount, maxCount, minAmount } = cfg;
@@ -187,20 +167,21 @@ module.exports = {
                 return pl.tell(_info +
                     `§c总金额(${amount})不能少于红包个数(${count})，每包至少 1 ${_eco.coinName}！`);
 
-            const balance = Money.get(pl);
+            const balance = _Economy.get(pl);
             if (balance === null || balance === undefined || balance < amount)
                 return pl.tell(_info + L("rp.send.no.balance", "余额不足"));
 
-            // 扣款 + 通知
-            Money.reduce(pl, amount);
-            _Notify.send(pl, _Notify.fmt.system("reduce", amount, _eco.coinName, L("rp.send.deduct.reason", "发送红包")));
-
-            sending = true;
-            const id         = DB.nextId();
+            const id = DB.data.nextId;
             const isSpecific = !!(targetPlayer && targetPlayer.trim());
+            if (isSpecific && identity.isKey(targetPlayer.trim())) return pl.tell(failure());
+            const senderKey = identity.key(pl);
+            const targetKey = isSpecific ? identity.key(targetPlayer.trim()) : null;
+            if (!senderKey || (isSpecific && !targetKey)) return pl.tell(identity.unavailable());
             const packet = {
                 id,
                 sender:          pl.realName,
+                senderKey,
+                targetKey,
                 amount,
                 count,
                 remaining:       count,
@@ -216,10 +197,23 @@ module.exports = {
                 expireAt:        Date.now() + (cfg.expireTime * 1000)
             };
 
-            DB.setPacket(id, packet);
-            expiryQueue.push({ id, expireAt: packet.expireAt });
-            expiryQueue.sort((a, b) => a.expireAt - b.expireAt);
-            sending = false;
+            if (!Number.isSafeInteger(id + 1) || !Number.isFinite(packet.expireAt))
+                return pl.tell(failure());
+            const ok = guard.run(["rp:" + id, "player:" + pl.realName], "发红包",
+                {id, name: pl.realName, amount, count}, () => {
+                    if (!_Economy.execute(pl, "reduce", amount, "发送红包", true, true)) return false;
+                    try { DB.commit(id, packet, id + 1); }
+                    catch (e) {
+                        if (!_Economy.execute(pl, "add", amount, "红包退回", true, true))
+                            throw new Error("红包保存和退款均失败: " + e.message);
+                        logError("[Redpacket] 保存失败，已原额退款: " + e.message);
+                        return false;
+                    }
+                    return true;
+                });
+            if (!ok) return pl.tell(failure());
+            try { globalThis.Logger.change(pl.realName, -amount, "发送红包", _Economy.get(pl)); }
+            catch (e) { logError("[Redpacket] 记账失败: " + e.message); }
 
             const typeName = L(
                 packet.packetType === "random" ? "rp.type.random.short" : "rp.type.average.short",
@@ -258,6 +252,7 @@ module.exports = {
         // 领红包
         // ════════════════════════════════════════════════════════
         function cmdOpen(pl) {
+            if (!identity.key(pl)) return pl.tell(identity.unavailable());
             const now       = Date.now();
             // 快照防止遍历时删除元素导致跳过
             const allPkts   = Object.values(DB.allPackets());
@@ -267,9 +262,7 @@ module.exports = {
                 if (p.expireAt <= now)                       { expirePacket(p); continue; }
                 if (p.remainingAmount < p.remaining)         { expirePacket(p); continue; }
                 if (p.remaining <= 0)                        continue;
-                if (p.recipients.includes(pl.realName))      continue;
-                if (p.targetType === "specific" &&
-                    p.targetPlayer.toLowerCase() !== pl.realName.toLowerCase()) continue;
+                if (claimed(p, pl) || !matches(p, pl)) continue;
                 available.push(p);
             }
 
@@ -285,17 +278,19 @@ module.exports = {
 
             amount = Math.max(1, Math.min(amount, packet.remainingAmount));
 
-            packet.remaining--;
-            packet.remainingAmount -= amount;
-            packet.recipients.push(pl.realName);
-
-            if (packet.remaining <= 0) {
-                DB.delPacket(packet.id);
-            } else {
-                DB.setPacket(packet.id, packet);
-            }
-
-            Money.add(pl, amount);
+            const updated = { ...packet,
+                remaining: packet.remaining - 1,
+                remainingAmount: packet.remainingAmount - amount,
+                recipients: packet.recipients.concat(pl.realName),
+                recipientKeys: (packet.recipientKeys || packet.recipients.map(() => null)).concat(identity.key(pl))
+            };
+            const ok = guard.run(["rp:" + packet.id, "player:" + pl.realName], "领红包",
+                {id: packet.id, name: pl.realName, amount}, () => {
+                    if (!_Economy.execute(pl, "add", amount, "领取红包", false, true)) return false;
+                    DB.commit(packet.id, updated.remaining > 0 ? updated : null);
+                    return true;
+                });
+            if (!ok) return pl.tell(failure());
 
             const typeName = L(
                 packet.packetType === "random" ? "rp.type.random.short" : "rp.type.average.short",
@@ -310,7 +305,7 @@ module.exports = {
                 .replace("${amount}", amount)
                 .replace("${coin}",   _eco.coinName));
 
-            const sender = mc.getPlayer(packet.sender);
+            const sender = senderOnline(packet);
             if (sender && sender.realName !== pl.realName) {
                 sender.tell(_info +
                     L("rp.open.notify.sender", `${pl.realName} 领取了你的红包，获得 ${amount} ${_eco.coinName}`)
@@ -324,6 +319,7 @@ module.exports = {
         // 红包列表 GUI
         // ════════════════════════════════════════════════════════
         function cmdList(pl) {
+            if (!identity.key(pl)) return pl.tell(identity.unavailable());
             const now     = Date.now();
             const allPkts = Object.values(DB.allPackets()); // 快照
             const form    = mc.newSimpleForm()
@@ -336,9 +332,7 @@ module.exports = {
                 if (p.expireAt <= now)                { expirePacket(p); continue; }
                 if (p.remainingAmount < p.remaining)  { expirePacket(p); continue; }
                 if (p.remaining <= 0)                 continue;
-                if (p.recipients.includes(pl.realName)) continue;
-                if (p.targetType === "specific" &&
-                    p.targetPlayer.toLowerCase() !== pl.realName.toLowerCase()) continue;
+                if (claimed(p, pl) || !matches(p, pl)) continue;
 
                 const sec   = Math.ceil((p.expireAt - now) / 1000);
                 const tName = L(
@@ -374,8 +368,9 @@ module.exports = {
         // 历史记录
         // ════════════════════════════════════════════════════════
         function cmdHistory(pl) {
+            if (!identity.key(pl)) return pl.tell(identity.unavailable());
             const history = Object.values(DB.allPackets()).filter(p =>
-                p.sender === pl.realName || p.recipients.includes(pl.realName)
+                (p.senderKey === identity.key(pl)) || claimed(p, pl)
             );
 
             if (history.length === 0)
@@ -388,7 +383,7 @@ module.exports = {
                 .setContent(L("rp.history.content", "最近 10 条"));
 
             history.slice(0, 10).forEach(p => {
-                const isSender  = p.sender === pl.realName;
+                const isSender = p.senderKey === identity.key(pl);
                 const role      = L(isSender ? "rp.role.sender" : "rp.role.receiver", isSender ? "已发" : "已领");
                 const typeTag   = L(p.packetType === "random" ? "rp.type.random.tag" : "rp.type.average.tag",
                                     p.packetType === "random" ? "[拼手气]" : "[普通]");
@@ -488,18 +483,11 @@ module.exports = {
         // 过期检测（每 30 秒）
         // ════════════════════════════════════════════════════════
         setInterval(() => {
-            const now     = Date.now();
-            // 先处理 expiryQueue
-            while (expiryQueue.length > 0 && expiryQueue[0].expireAt <= now) {
-                const item = expiryQueue.shift();
-                const p    = DB.getPacket(item.id);
-                if (p && p.expireAt <= now) expirePacket(p);
+            // 每轮只扫描一次；明确失败的过期退款保留原包，下一轮再试。
+            const now = Date.now();
+            for (const p of Object.values(DB.allPackets())) {
+                if (p.expireAt <= now || p.remainingAmount < p.remaining) expirePacket(p);
             }
-            // 快照扫描，清理损坏红包（不在队列里的漏网之鱼）
-            Object.values(DB.allPackets()).forEach(p => {
-                if (p.remaining > 0 && p.remainingAmount < p.remaining)
-                    expirePacket(p);
-            });
         }, 30 * 1000);
     }
 };

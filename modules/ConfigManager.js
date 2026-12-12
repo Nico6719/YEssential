@@ -243,8 +243,8 @@ class ConfigManager {
         
         // 强制刷盘所有写回存储（如果是 reload 触发的 init）
         if (globalThis.WriteBackStore) {
-            globalThis.WriteBackStore.flushAll();
-            logger.info("[WriteBackStore] 所有数据已强制刷盘（reload/init）");
+            const saved = globalThis.WriteBackStore.flushAll();
+            logInfo(`[WriteBackStore] 重载前成功保存 ${saved} 个存储`);
         }
 
         // 初始化独立的 Update 配置文件（Updateconfig.json）

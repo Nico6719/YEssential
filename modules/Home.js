@@ -9,6 +9,34 @@
 
 // 捕获全局 Store 实例，确保在异步回调（如 sendForm）中可用
 const homeStore = globalThis.homeStore;
+// 仅首次构建时遍历所有家；后续仅重建变更玩家的公开项。
+const publicHomes = new Map();
+let publicSnapshot = null;
+function refreshPublic(owner, homes) {
+    if (!PlayerIdentity.isKey(owner)) return;
+    const list = [];
+    for (const [name, h] of Object.entries(homes || {})) {
+        if (h && h.isPublic) list.push({ key: owner, name, x:h.x, y:h.y, z:h.z, dimid:h.dimid });
+    }
+    if (list.length) publicHomes.set(owner, list);
+    else publicHomes.delete(owner);
+    publicSnapshot = null;
+}
+homeStore.forEachEntry((homes, owner) => refreshPublic(owner, homes));
+homeStore.onChange(refreshPublic);
+function publicHomeList() {
+    if (publicSnapshot === null) {
+        publicSnapshot = [];
+        for (const group of publicHomes.values())
+            for (const h of group) publicSnapshot.push(h);
+    }
+    return publicSnapshot;
+}
+function stillPublic(h) {
+    const now = homeStore.get(h.key)?.[h.name];
+    return now && now.isPublic && now.dimid === h.dimid &&
+        now.x === h.x && now.y === h.y && now.z === h.z;
+}
 
 module.exports = {
     init: function () {
@@ -63,12 +91,14 @@ function _showHomeMainGui(pl) {
 function TpHome(plname) {
     const pl = mc.getPlayer(plname);
     if (!pl) return;
+    const owner = PlayerIdentity.key(pl);
+    if (!owner) return pl.tell(PlayerIdentity.unavailable());
     const homeConf = CachePool.conf("Home");
     const cost     = homeConf.tp;
     const coinName = economyCfg.coinName;
 
     let lst    = [];
-    let pldata = homeStore.get(pl.realName) || {};
+    let pldata = homeStore.get(owner) || {};
 
     const fm = mc.newSimpleForm();
     fm.setTitle(CachePool.lang("home.tp"));
@@ -87,6 +117,7 @@ function TpHome(plname) {
         fm2.addLabel("传送家需要花费" + cost + coinName);
         fm2.addLabel("坐标：" + pldata[lst[id]].x + "," + pldata[lst[id]].y + "," + pldata[lst[id]].z + " " + transdimid[pldata[lst[id]].dimid]);
         pl.sendForm(fm2, (pl, data) => {
+            if (!pl || PlayerIdentity.key(pl) !== owner) return;
             if (data == null) return pl.runcmd("home");
             if (!EconomyManager.checkAndReduce(pl.realName, cost, "回家传送")) return showInsufficientMoneyGui(pl, cost, "home");
             setTimeout(() => {
@@ -105,23 +136,13 @@ function TpHome(plname) {
 function ShareHome(plname) {
     const pl = mc.getPlayer(plname);
     if (!pl) return;
+    const owner = PlayerIdentity.key(pl);
+    if (!owner) return pl.tell(PlayerIdentity.unavailable());
     const homeConf = CachePool.conf("Home");
     const cost     = homeConf.tp;
     const coinName = economyCfg.coinName;
 
-    let allData;
-    try { allData = homeStore.getAll(); } catch (e) { allData = {}; }
-
-    const publicList = [];
-    for (let owner in allData) {
-        const homes = allData[owner];
-        for (let homeName in homes) {
-            if (homes[homeName].isPublic) {
-                publicList.push({ owner, name: homeName, x: homes[homeName].x, y: homes[homeName].y, z: homes[homeName].z, dimid: homes[homeName].dimid });
-            }
-        }
-    }
-
+    const publicList = publicHomeList();
     const fm = mc.newSimpleForm();
     fm.setTitle(CachePool.lang("home.share"));
 
@@ -133,7 +154,7 @@ function ShareHome(plname) {
 
     fm.setContent(CachePool.lang("home.choose.public.home"));
     publicList.forEach(h => {
-        fm.addButton(h.owner + " " + h.name + "\n§l" + transdimid[h.dimid] + " " + h.x + "," + h.y + "," + h.z);
+        fm.addButton(PlayerIdentity.label(h.key) + " " + h.name + "\n§l" + transdimid[h.dimid] + " " + h.x + "," + h.y + "," + h.z);
     });
 
     pl.sendForm(fm, (pl, id) => {
@@ -141,16 +162,18 @@ function ShareHome(plname) {
         const h   = publicList[id];
         const fm2 = mc.newCustomForm();
         fm2.setTitle(info + CachePool.lang("home.share"));
-        fm2.addLabel("§l传送目标：§r" + h.name + " §7(" + h.owner + ")");
+        fm2.addLabel("§l传送目标：§r" + h.name + " §7(" + PlayerIdentity.label(h.key) + ")");
         fm2.addLabel("坐标：" + h.x + "," + h.y + "," + h.z + " " + transdimid[h.dimid]);
         fm2.addLabel("您的" + coinName + "：" + String(Economy.get(pl)));
         fm2.addLabel("传送花费：" + cost + coinName);
         pl.sendForm(fm2, (pl, data) => {
+            if (!pl || PlayerIdentity.key(pl) !== owner) return;
             if (data == null) return pl.runcmd("home");
+            if (!stillPublic(h)) return pl.tell(info + CachePool.lang("home.no.public.homes"));
             if (!EconomyManager.checkAndReduce(pl.realName, cost, "公共家传送")) return showInsufficientMoneyGui(pl, cost, "home");
             setTimeout(() => {
                 pl.teleport(parseFloat(h.x), parseFloat(h.y), parseFloat(h.z), parseInt(h.dimid));
-                pl.sendText(info + "传送至公共家 §e" + h.name + "§r (" + h.owner + ") 成功！");
+                pl.sendText(info + "传送至公共家 §e" + h.name + "§r (" + PlayerIdentity.label(h.key) + ") 成功！");
             }, 200);
             mc.runcmdEx(`camera ${pl.realName} fade time 0.15 0.5 0.35 color 0 0 0`);
         });
@@ -164,8 +187,10 @@ function ShareHome(plname) {
 function HomeSeetings(plname) {
     const pl = mc.getPlayer(plname);
     if (!pl) return;
+    const owner = PlayerIdentity.key(pl);
+    if (!owner) return pl.tell(PlayerIdentity.unavailable());
 
-    const pldata = homeStore.get(pl.realName) || {};
+    const pldata = homeStore.get(owner) || {};
     const lst    = Object.keys(pldata);
 
     if (lst.length === 0) {
@@ -194,8 +219,9 @@ function HomeSeetings(plname) {
         fm2.addInput(CachePool.lang("home.rename"), homeName, "", lang.get("home.add.input.tip") || "");
 
         pl.sendForm(fm2, (pl, data) => {
+            if (!pl || PlayerIdentity.key(pl) !== owner) return;
             if (data == null) return HomeSeetings(pl.realName);
-            const pldata2    = homeStore.get(pl.realName) || {};
+            const pldata2    = homeStore.get(owner) || {};
             const newIsPublic = data[1];
             const newName     = (data[2] && data[2].trim()) ? data[2].trim() : null;
 
@@ -206,7 +232,7 @@ function HomeSeetings(plname) {
                 homeName = newName;
             }
             pldata2[homeName].isPublic = newIsPublic;
-            homeStore.set(pl.realName, pldata2);
+            homeStore.set(owner, pldata2);
 
             const statusText = newIsPublic ? "§b公开" : "§d私有";
             pl.sendText(info + "家 §e" + homeName + "§r 设置已更新！公开状态：" + statusText);
@@ -222,12 +248,14 @@ function HomeSeetings(plname) {
 function DelHome(plname) {
     const pl = mc.getPlayer(plname);
     if (!pl) return;
+    const owner = PlayerIdentity.key(pl);
+    if (!owner) return pl.tell(PlayerIdentity.unavailable());
     const homeConf = CachePool.conf("Home");
     const cost     = homeConf.del;
     const coinName = economyCfg.coinName;
 
     let lst    = [];
-    let pldata = homeStore.get(pl.realName) || {};
+    let pldata = homeStore.get(owner) || {};
 
     const fm = mc.newSimpleForm();
     fm.setTitle(CachePool.lang("home.del"));
@@ -246,10 +274,11 @@ function DelHome(plname) {
         fm2.addLabel("删除家需要花费" + cost + coinName);
         fm2.addLabel("坐标：" + pldata[lst[id]].x + "," + pldata[lst[id]].y + "," + pldata[lst[id]].z + " " + transdimid[pldata[lst[id]].dimid]);
         pl.sendForm(fm2, (pl, data) => {
+            if (!pl || PlayerIdentity.key(pl) !== owner) return;
             if (data == null) return pl.tell(info + CachePool.lang("gui.exit"));
             if (!EconomyManager.checkAndReduce(pl.realName, cost, "删除家")) return showInsufficientMoneyGui(pl, cost, "home");
             delete pldata[lst[id]];
-            homeStore.set(pl.realName, pldata);
+            homeStore.set(owner, pldata);
             pl.sendText(info + "删除家 " + lst[id] + " 成功！");
         });
     });
@@ -262,12 +291,14 @@ function DelHome(plname) {
 function AddHome(plname) {
     const pl = mc.getPlayer(plname);
     if (!pl) return;
+    const owner = PlayerIdentity.key(pl);
+    if (!owner) return pl.tell(PlayerIdentity.unavailable());
     const homeConf  = CachePool.conf("Home");
     const cost      = homeConf.add;
     const HomeCount = homeConf.MaxHome;
     const coinName  = economyCfg.coinName;
 
-    const pldata = homeStore.get(pl.realName) || {};
+    const pldata = homeStore.get(owner) || {};
     if (Object.keys(pldata).length >= HomeCount)
         return pl.sendText(info + "您的家数量已达到上限值:" + HomeCount + "!");
 
@@ -280,9 +311,10 @@ function AddHome(plname) {
     fm.addSwitch("设置为公共家（其他玩家可传送至此）", false);                                          // data[4]
 
     pl.sendForm(fm, (pl, data) => {
+        if (!pl || PlayerIdentity.key(pl) !== owner) return;
         if (data == null) return pl.runcmd("home");
         if (data[3] == "" || !data[3]) return pl.tell(info + CachePool.lang("home.name.noinput"));
-        const pldata2 = homeStore.get(pl.realName) || {};
+        const pldata2 = homeStore.get(owner) || {};
         if (Object.keys(pldata2).includes(data[3])) return pl.tell(info + CachePool.lang("home.name.repetitive"));
         if (!EconomyManager.checkAndReduce(pl.realName, cost, "添加家")) return showInsufficientMoneyGui(pl, cost, "home");
         const feet = pl.feetPos;
@@ -293,7 +325,7 @@ function AddHome(plname) {
             dimid:   Number(feet.dimid),
             isPublic: data[4]
         };
-        homeStore.set(pl.realName, pldata2);
+        homeStore.set(owner, pldata2);
         const pubMsg = data[4] ? " §a(已设为公共家，其他玩家可传送)" : "";
         pl.sendText(info + "添加家：" + data[3] + " 成功！" + pubMsg);
     });

@@ -10,6 +10,7 @@ Copyright (C) 2026 Nico6719
 发布渠道：GitHub / MineBBS / KlpBBS
 许可证全文：https://www.gnu.org/licenses/agpl-3.0.html
 ----------------------------------*/
+// 已修改：v2.13.8 经济结算、身份迁移与性能优化。
 // LiteLoader-AIDS automatic generated
 /// <reference path="c:\Users\Admin/dts/helperlib/src/index.d.ts"/> 
 const _modsRoot = String((typeof ll !== "undefined" && ll.pluginsRoot) ? ll.pluginsRoot : "./plugins")
@@ -21,18 +22,106 @@ const pluginpath = _modsRoot + "/YEssential/";
 const datapath = _modsRoot + "/YEssential/data/";
 const NAME = `YEssential`;
 const PluginInfo =`基岩版多功能基础插件`;
-const version = "2.13.7";
+const version = "2.13.8";
 const regversion = version.split(".").map(Number);
 const info = "§l§d[-YEST-] §r§l> ";
 const offlineMoneyPath = datapath+"/Money/offlineMoney.json";
 const offlineNotifyPath = datapath+"/Money/offlineNotify.json";
 const langFilePath = YEST_LangDir + "zh_cn.json";
 
+// ── 全局随机颜色对（Logo、Tip、logInfo 共用）────────────────
+function randomVividColor() {
+    // 排除绿色(90°~150°)和深紫色(260°~300°)
+    // 可用色相段：[0,90) [150,260) [300,360) 共 260°
+    const rand = Math.random() * 260;
+    let h;
+    if      (rand < 90)  h = rand;           // 红/橙/黄
+    else if (rand < 200) h = rand + 60;      // 青/蓝  (150~260)
+    else                 h = rand + 100;     // 粉/洋红 (300~360)
+
+    const s = 0.90 + Math.random() * 0.10;  // 90%~100% 高饱和
+    const l = 0.65 + Math.random() * 0.15;  // 65%~80%  高亮度
+    const a = s * Math.min(l, 1 - l);
+    function f(n) {
+        const k = (n + h / 30) % 12;
+        return Math.round((l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1))) * 255);
+    }
+    return [f(0), f(8), f(4)];
+}
+
+function generateColorPair() {
+    const c1 = randomVividColor();
+    let c2, attempts = 0;
+    do {
+        c2 = randomVividColor();
+        const diff = Math.abs(c1[0]-c2[0]) + Math.abs(c1[1]-c2[1]) + Math.abs(c1[2]-c2[2]);
+        if (diff > 150 || attempts++ > 20) break;
+    } while (true);
+    return [c1, c2];
+}
+
+// 全局唯一颜色对，本次启动所有渐变共用
+const [GLOBAL_C1, GLOBAL_C2] = generateColorPair();
+
+function globalLerpColor(t) {
+    return [
+        Math.round(GLOBAL_C1[0] + (GLOBAL_C2[0] - GLOBAL_C1[0]) * t),
+        Math.round(GLOBAL_C1[1] + (GLOBAL_C2[1] - GLOBAL_C1[1]) * t),
+        Math.round(GLOBAL_C1[2] + (GLOBAL_C2[2] - GLOBAL_C1[2]) * t)
+    ];
+}
+function randomGradientLog(text) {
+      text = String(text).replace(/§[0-9a-fk-or]/gi, "");
+      const len = text.length;
+      if (len === 0) { logger.log('\x1b[0m'); return; }
+      // [perf-p3] 原先每字符调 globalLerpColor() 会 new 一个三元组数组（79 字符 = 79 次分配），
+      // 改为标量内联；输出与原实现逐字节一致，QuickJS 下 1.6×。
+      // t 仍用原表达式 i/(len-1)，避免浮点取倒数相乘引入 1ULP 差异。
+      const r1 = GLOBAL_C1[0], g1 = GLOBAL_C1[1], b1 = GLOBAL_C1[2];
+      const r2 = GLOBAL_C2[0], g2 = GLOBAL_C2[1], b2 = GLOBAL_C2[2];
+      let out = '';
+      for (let i = 0; i < len; i++) {
+          const t = len <= 1 ? 0 : i / (len - 1);
+          out += "\x1b[38;2;" + Math.round(r1 + (r2 - r1) * t) + ";" +
+                 Math.round(g1 + (g2 - g1) * t) + ";" +
+                 Math.round(b1 + (b2 - b1) * t) + "m" + text[i];
+      }
+      logger.log(out + '\x1b[0m');
+}
+(function initLogging() {
+  // ── 渐变日志工具 ──────────────────────────────────────────
+  function gradientLog(text, r1, g1, b1, r2, g2, b2, level) {
+      text = String(text).replace(/§[0-9a-fk-or]/gi, "");
+      const len = text.length;
+      if (len === 0) { logger.log('\x1b[0m'); return; }
+      // [perf-p3] 同 randomGradientLog：去掉模板串与中间变量，输出逐字节一致
+      // t 仍用原表达式 i/(len-1)，避免浮点取倒数相乘引入 1ULP 差异。
+      let out = '';
+      for (let i = 0; i < len; i++) {
+          const t = len <= 1 ? 0 : i / (len - 1);
+          out += "\x1b[38;2;" + Math.round(r1 + (r2 - r1) * t) + ";" +
+                 Math.round(g1 + (g2 - g1) * t) + ";" +
+                 Math.round(b1 + (b2 - b1) * t) + "m" + text[i];
+      }
+      // [fix] info/warn/error 走对应级别，保留 INF/WRN/ERR 前缀；level 缺省按普通 log
+      const line = out + '\x1b[0m';
+      if (level === 'info') logger.info(line);
+      else if (level === 'warn') logger.warn(line);
+      else if (level === 'error') logger.error(line);
+      else logger.log(line);
+  }
+  const logInfo  = text => gradientLog(text, GLOBAL_C1[0], GLOBAL_C1[1], GLOBAL_C1[2], GLOBAL_C2[0], GLOBAL_C2[1], GLOBAL_C2[2], 'info');
+  const logError = text => gradientLog(text, 255,  80,   0, 200,   0,   0, 'error');
+  const logWarn  = text => gradientLog(text, 255, 240,   0, 255, 140,   0, 'warn');
+  // 暴露给模块使用（Cleanmgr / AsyncUpdateChecker 等需要按级别输出日志）
+  Object.assign(globalThis, { logInfo, logWarn, logError });
+})();
+globalThis.randomGradientLog = randomGradientLog;
+
 // ── 核心配置文件初始化 ──
 let lang = new JsonConfigFile(langFilePath, JSON.stringify({}));
 let conf = new JsonConfigFile(pluginpath +"/Config/config.json",JSON.stringify({}));
-let homedata = new JsonConfigFile(datapath +"homedata.json",JSON.stringify({}));
-let warpdata = new JsonConfigFile(datapath +"warpdata.json",JSON.stringify({}));
+let homedata, warpdata;
 
 // ── Preinit: 同步加载核心模块 ──
 (function preinit() {
@@ -43,21 +132,16 @@ let warpdata = new JsonConfigFile(datapath +"warpdata.json",JSON.stringify({}));
         });
         
         // ConfigManager 最先跑，确保 conf 文件在 CachePool 读取前已初始化完毕
-        // ConfigManager 内部调用 randomGradientLog，提前注入占位函数
-        if (!globalThis.randomGradientLog) {
-            globalThis.randomGradientLog = (text) => logger.info(text);
-        }
         require(pluginpath + "modules/ConfigManager.js");
         require(pluginpath + "modules/I18n.js");
         require(pluginpath + "modules/CachePool.js");
         require(pluginpath + "modules/WriteBackStore.js");
         
-        if (globalThis.WriteBackStore) {
-            globalThis.homeStore = globalThis.WriteBackStore.create(homedata, "home");
-            globalThis.warpStore = globalThis.WriteBackStore.create(warpdata, "warp");
-        }
+        globalThis.homeStore = homedata = WriteBackStore.create(datapath + "homedata.json", "home");
+        globalThis.warpStore = warpdata = WriteBackStore.create(datapath + "warpdata.json", "warp");
     } catch (e) {
-        logger.error("[YEssential] Preinit 失败: " + (e.message || e));
+        logError("[YEssential] 预初始化失败: " + (e.message || e));
+        throw e;
     }
 })();
 
@@ -74,20 +158,12 @@ ll.registerPlugin(NAME, PluginInfo,regversion, {
 // [fix] 插件卸载/reload 兜底落盘
 ll.onUnload(() => {
     try {
-        // [perf-fix] 红包数据改为防抖写盘，卸载前强制落盘
-        if (globalThis.redpacketData && typeof globalThis.redpacketData.flush === "function") {
-            globalThis.redpacketData.flush();
-        }
-    } catch (e) {
-        logger.error(`onUnload 保存红包数据失败: ${e.message}`);
-    }
-    try {
         if (globalThis.WriteBackStore) {
             const n = globalThis.WriteBackStore.flushAll();
-            randomGradientLog(`卸载插件前已保存 ${n} 个数据存储`);
+            logInfo(`[WriteBackStore] 卸载前成功保存 ${n} 个存储`);
         }
     } catch (e) {
-        logger.error(`onUnload 保存数据失败: ${e.message}`);
+        logError(`[WriteBackStore] 卸载前保存失败: ${e.message}`);
     }
 });
 
@@ -166,31 +242,48 @@ let modulelist = new JsonConfigFile(pluginpath +"/modules/modulelist.json",JSON.
 
 let rtpdata = new JsonConfigFile(datapath +"/RTPData/Rtpdata.json",JSON.stringify({}));
   
-let _noticeconfJcf = new JsonConfigFile(datapath + "/NoticeSettingsData/playersettingdata.json",JSON.stringify({}));
-let noticeconf = _noticeconfJcf;
-
-let _pvpConfigJcf = new JsonConfigFile(datapath +"/PVPSettingsData/pvp_data.json",JSON.stringify({}));
-let pvpConfig = _pvpConfigJcf;
-
-let MdataPath = datapath +"/Money/Moneyranking.json";
-
-let offlineMoney = new JsonConfigFile(offlineMoneyPath, "{}");
-
-let _moneyHistoryJcf = new JsonConfigFile(datapath +"/Money/MoneyHistory.json",JSON.stringify({}));
-let MoneyHistory = _moneyHistoryJcf;
-
-let moneyranking = new JsonConfigFile(MdataPath, "{}");
-
-// 所有 JCF 声明完毕，统一创建 Store（顺序必须在最后一个 JCF 之后）
-if (globalThis.WriteBackStore) {
-    globalThis.noticeStore       = globalThis.WriteBackStore.create(_noticeconfJcf,   "noticeconf");
-    globalThis.pvpStore          = globalThis.WriteBackStore.create(_pvpConfigJcf,    "pvpConfig");
-    globalThis.moneyHistoryStore = globalThis.WriteBackStore.create(_moneyHistoryJcf, "moneyHistory");
-    globalThis.moneyRankingStore = globalThis.WriteBackStore.create(moneyranking,     "moneyRanking");
-    noticeconf   = globalThis.noticeStore;
-    pvpConfig    = globalThis.pvpStore;
-    MoneyHistory = globalThis.moneyHistoryStore;
-}
+// 六个写回存储直接读 JSON，避免损坏文件在原生 JCF 销毁时再次被解析。
+const MdataPath = datapath + "/Money/Moneyranking.json";
+const noticeconf = globalThis.noticeStore = WriteBackStore.create(datapath + "/NoticeSettingsData/playersettingdata.json", "noticeconf");
+const pvpConfig = globalThis.pvpStore = WriteBackStore.create(datapath + "/PVPSettingsData/pvp_data.json", "pvpConfig");
+const MoneyHistory = globalThis.moneyHistoryStore = WriteBackStore.create(datapath + "/Money/MoneyHistory.json", "moneyHistory");
+const moneyranking = globalThis.moneyRankingStore = WriteBackStore.create(MdataPath, "moneyRanking");
+// P1：XUID 始终按字符串处理，未认证/未知玩家仍按原名读写。
+const PlayerIdentity = {
+    labels: WriteBackStore.create(datapath + "PlayerLabels.json", "playerLabels"),
+    isKey(key) {
+        return typeof key === "string" && /^xuid:[1-9][0-9]{0,19}$/.test(key) &&
+            (key.length < 25 || key.slice(5) <= "18446744073709551615");
+    },
+    key(subject) {
+        // 不把同名、显示标签或无效 XUID 当作历史归属证明。
+        try {
+            if (typeof subject === "string" && this.isKey(subject)) return subject;
+            const name = typeof subject === "string" ? subject : subject.realName;
+            if (!name) return null;
+            const pl = typeof subject === "string" ? mc.getPlayer(name) : subject;
+            if (pl && pl.realName !== name) return null;
+            const uid = pl ? pl.xuid : data.name2xuid(name);
+            if (typeof uid !== "string" || !this.isKey("xuid:" + uid)) return null;
+            if (!pl && data.xuid2name(uid) !== name) return null;
+            return "xuid:" + uid;
+        } catch (e) { return null; }
+    },
+    unavailable() { return info + CachePool.lang("identity.unavailable"); },
+    label(key) {
+        return this.isKey(key) ? (this.labels.get(key) || "离线玩家") : key;
+    },
+    bind(pl) {
+        const name = pl.realName, key = this.key(pl);
+        if (!key) {
+            logWarn("无法确认 XUID，跳过个人数据绑定与离线结算: " + name);
+            return;
+        }
+        // 只更新当前身份的显示名。旧名字记录原地保留，不读、不合并、不删除。
+        if (this.labels.get(key) !== name) this.labels.set(key, name);
+    }
+};
+globalThis.PlayerIdentity = PlayerIdentity;
 
 const defaultServerConfig = JSON.stringify({
     servers: [
@@ -202,65 +295,6 @@ let servertp = new JsonConfigFile(datapath +"/TrSeverData/server.json", defaultS
 
 let tpacfg = new JsonConfigFile(datapath +"/TpaSettingsData/tpaAutoRejectConfig.json",JSON.stringify({}));
 
-// ── 全局随机颜色对（Logo、Tip、logInfo 共用）────────────────
-function randomVividColor() {
-    // 排除绿色(90°~150°)和深紫色(260°~300°)
-    // 可用色相段：[0,90) [150,260) [300,360) 共 260°
-    const rand = Math.random() * 260;
-    let h;
-    if      (rand < 90)  h = rand;           // 红/橙/黄
-    else if (rand < 200) h = rand + 60;      // 青/蓝  (150~260)
-    else                 h = rand + 100;     // 粉/洋红 (300~360)
-
-    const s = 0.90 + Math.random() * 0.10;  // 90%~100% 高饱和
-    const l = 0.65 + Math.random() * 0.15;  // 65%~80%  高亮度
-    const a = s * Math.min(l, 1 - l);
-    function f(n) {
-        const k = (n + h / 30) % 12;
-        return Math.round((l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1))) * 255);
-    }
-    return [f(0), f(8), f(4)];
-}
-
-function generateColorPair() {
-    const c1 = randomVividColor();
-    let c2, attempts = 0;
-    do {
-        c2 = randomVividColor();
-        const diff = Math.abs(c1[0]-c2[0]) + Math.abs(c1[1]-c2[1]) + Math.abs(c1[2]-c2[2]);
-        if (diff > 150 || attempts++ > 20) break;
-    } while (true);
-    return [c1, c2];
-}
-
-// 全局唯一颜色对，本次启动所有渐变共用
-const [GLOBAL_C1, GLOBAL_C2] = generateColorPair();
-
-function globalLerpColor(t) {
-    return [
-        Math.round(GLOBAL_C1[0] + (GLOBAL_C2[0] - GLOBAL_C1[0]) * t),
-        Math.round(GLOBAL_C1[1] + (GLOBAL_C2[1] - GLOBAL_C1[1]) * t),
-        Math.round(GLOBAL_C1[2] + (GLOBAL_C2[2] - GLOBAL_C1[2]) * t)
-    ];
-}
-function randomGradientLog(text) {
-      text = String(text).replace(/§[0-9a-fk-or]/gi, "");
-      const len = text.length;
-      if (len === 0) { logger.log('\x1b[0m'); return; }
-      // [perf-p3] 原先每字符调 globalLerpColor() 会 new 一个三元组数组（79 字符 = 79 次分配），
-      // 改为标量内联；输出与原实现逐字节一致，QuickJS 下 1.6×。
-      // t 仍用原表达式 i/(len-1)，避免浮点取倒数相乘引入 1ULP 差异。
-      const r1 = GLOBAL_C1[0], g1 = GLOBAL_C1[1], b1 = GLOBAL_C1[2];
-      const r2 = GLOBAL_C2[0], g2 = GLOBAL_C2[1], b2 = GLOBAL_C2[2];
-      let out = '';
-      for (let i = 0; i < len; i++) {
-          const t = len <= 1 ? 0 : i / (len - 1);
-          out += "\x1b[38;2;" + Math.round(r1 + (r2 - r1) * t) + ";" +
-                 Math.round(g1 + (g2 - g1) * t) + ";" +
-                 Math.round(b1 + (b2 - b1) * t) + "m" + text[i];
-      }
-      logger.log(out + '\x1b[0m');
-}
 // ── 模块全局依赖注入 ────────────────────────────────────────
 // 通过 globalThis 显式暴露供所有模块访问（包括 PVP、Fcam、Notice 等）
 var stats = false; // 维护状态，避免 IIFE 内 "stats is not defined"
@@ -269,7 +303,7 @@ Object.assign(globalThis, {
     conf, lang, info, datapath, pluginpath,
     pvpConfig, noticeconf, homedata, warpdata, rtpdata,
     MoneyHistory, moneyranking, tpacfg, servertp,
-    offlineMoney, offlineMoneyPath, MdataPath,
+    offlineMoneyPath, MdataPath,
     // 常量
     YEST_LangDir, NAME, version, regversion, PluginInfo,
     langFilePath,
@@ -301,33 +335,6 @@ Object.assign(globalThis, {
 
   var BASE_PATH = pluginpath + "modules/";
 
-  // ── 渐变日志工具 ──────────────────────────────────────────
-  function gradientLog(text, r1, g1, b1, r2, g2, b2, level) {
-      text = String(text).replace(/§[0-9a-fk-or]/gi, "");
-      const len = text.length;
-      if (len === 0) { logger.log('\x1b[0m'); return; }
-      // [perf-p3] 同 randomGradientLog：去掉模板串与中间变量，输出逐字节一致
-      // t 仍用原表达式 i/(len-1)，避免浮点取倒数相乘引入 1ULP 差异。
-      let out = '';
-      for (let i = 0; i < len; i++) {
-          const t = len <= 1 ? 0 : i / (len - 1);
-          out += "\x1b[38;2;" + Math.round(r1 + (r2 - r1) * t) + ";" +
-                 Math.round(g1 + (g2 - g1) * t) + ";" +
-                 Math.round(b1 + (b2 - b1) * t) + "m" + text[i];
-      }
-      // [fix] info/warn/error 走对应级别，保留 INF/WRN/ERR 前缀；level 缺省按普通 log
-      const line = out + '\x1b[0m';
-      if (level === 'info') logger.info(line);
-      else if (level === 'warn') logger.warn(line);
-      else if (level === 'error') logger.error(line);
-      else logger.log(line);
-  }
-  const logInfo  = text => gradientLog(text, GLOBAL_C1[0], GLOBAL_C1[1], GLOBAL_C1[2], GLOBAL_C2[0], GLOBAL_C2[1], GLOBAL_C2[2], 'info');
-  const logError = text => gradientLog(text, 255,  80,   0, 200,   0,   0, 'error');
-  const logWarn  = text => gradientLog(text, 255, 240,   0, 255, 140,   0, 'warn');
-  // 暴露给模块使用（Cleanmgr / AsyncUpdateChecker 等需要按级别输出日志）
-  Object.assign(globalThis, { logInfo, logWarn, logError });
-  // ─────────────────────────────────────────────────────────
 
   var modules = [];
   try {
@@ -569,59 +576,17 @@ function ranking(plname) {
     let pl = mc.getPlayer(plname);
     if (!pl) return;
 
-    // 优先用 WriteBackStore.getAll()（内存直取），回退裸文件读
-    let datas = globalThis.moneyRankingStore
-        ? globalThis.moneyRankingStore.getAll()
-        : (moneyranking.read() ? JSON.parse(moneyranking.read()) : {});
-
-    // 合并内存缓存中的其他玩家数据
-    for (let name in moneyCache) {
-        datas[name] = moneyCache[name];
-    }
-
-    // 强制获取“你自己”的当前实时余额
-    // 不管文件或缓存里是多少，现在立刻查一次真实的钱
-    let myRealMoney;
-    if (economyCfg.isLLMoney) {
-        myRealMoney = pl.getMoney(); // LLMoney模式
-    } else {
-        myRealMoney = pl.getScore(economyCfg.scoreboard); // 计分板模式
-    }
-
-    // 如果获取到了余额，强制覆盖进列表，保证你自己看到的数据是100%正确的
-    if (myRealMoney !== undefined && myRealMoney !== null) {
-        datas[pl.realName] = myRealMoney;
-        
-        // 顺便更新一下缓存，防止下次又变回去
-        moneyCache[pl.realName] = myRealMoney;
-        moneyDirty = true;
-    }
-
-    // 4. 数据转为数组并排序
-    let lst = Object.keys(datas).map(name => ({
-        name: name,
-        money: datas[name]
-    }));
-
-    if (lst.length === 0) {
-        pl.tell(info + CachePool.lang("no.ranking.data"));
-        return;
-    }
-
-    // 从大到小排序
-    lst.sort((a, b) => b.money - a.money);
-    
-    // 截取前50名
-    const rankingData = lst.slice(0, 50);
+    const myRealMoney = Economy.get(pl);
+    const { rows: rankingData, total, time } = wealthView(PlayerIdentity.key(pl), myRealMoney);
+    if (!rankingData.length) return pl.tell(info + CachePool.lang("no.ranking.data"));
     // === 模式 1: 详细 UI ===
     if (CachePool.conf("Economy").RankingModel == "New" ) {
-        const total = rankingData.reduce((sum, curr) => sum + curr.money, 0);
 
         let form = mc.newSimpleForm()
             .setTitle(`§l§6■ 财富排行榜 ■ §r§8[前${rankingData.length}名]`)
             .setContent(
                 `§7服务器总财富: §6${formatMoney(total)}\n` +
-                `§7统计时间: §f${new Date().toLocaleTimeString()}\n` +
+                `§7统计时间: §f${new Date(time).toLocaleTimeString()}\n` +
                 `§6点击按钮返回菜单 | §a你的余额: ${formatMoney(myRealMoney)}\n` +
                 `§8═════════════════════`
             );
@@ -631,7 +596,8 @@ function ranking(plname) {
             const percentage = total > 0 ? (v.money / total * 100).toFixed(1) : "0.0";
             
             // 如果这一行是你自己，加粗显示
-            let entryName = v.name === pl.realName ? `§e§l[我] ${v.name}§r` : v.name;
+            const label = PlayerIdentity.label(v.name);
+            let entryName = v.name === PlayerIdentity.key(pl) ? `§e§l[我] ${label}§r` : label;
 
             form.addButton(
                 `${getRankPrefix(rank)} §l${rank}. §r${entryName}\n` +
@@ -660,14 +626,10 @@ function ranking(plname) {
     } 
     // === 模式 0: 简单文本列表 ===
     else {
-        // 在重载前强制刷盘所有数据，防止内存数据丢失
-        if (globalThis.WriteBackStore) {
-            globalThis.WriteBackStore.flushAll();
-        }
         let form = mc.newSimpleForm();
         let str = '';
         rankingData.forEach((v) => {
-            str += `${v.name}: ${v.money}\n`;
+            str += `${PlayerIdentity.label(v.name)}: ${v.money}\n`;
         });
         form.setTitle(CachePool.lang("ranking.list"));
         form.setContent(str);
@@ -677,49 +639,65 @@ function ranking(plname) {
     }
 }
 
-// 金币排行榜更新优化 - 使用内存缓存减少文件I/O
-let moneyCache = {};
-let moneyDirty = false;
-function updateSinglePlayerCache(pl) {
-    if (!pl) return;
-    const isLLMoney = economyCfg.isLLMoney;
-    const moneyValue = isLLMoney ? pl.getMoney() : pl.getScore(economyCfg.scoreboard);
-    if (moneyValue !== null && moneyValue !== undefined) {
-        if (moneyCache[pl.realName] !== moneyValue) {
-            moneyCache[pl.realName] = moneyValue;
-            moneyDirty = true;
-        }
+// 只保留前 51 名：若查看者的实时余额降低，用第 51 名补位。
+// 同额按原存储顺序；不把打开表单当作一次数据修改。
+let wealthCache = null;
+function insertRank(rows, name, money) {
+    if (rows.length === 51 && rows[50].money >= money) return;
+    let lo = 0, hi = rows.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (rows[mid].money >= money) lo = mid + 1;
+        else hi = mid;
     }
+    rows.splice(lo, 0, {name, money});
+    if (rows.length > 51) rows.pop();
 }
 
-// [fix] 加 __YEST_FIRST_LOAD__ 保护
-if (__YEST_FIRST_LOAD__) {
-setInterval(() => {
-    CachePool.getOnlinePlayers().forEach(pl => updateSinglePlayerCache(pl));
-}, 30000);
-
-// 每60秒批量写入文件（仅在有变化时）
-setInterval(() => {
-    if (moneyDirty) {
-        const store = globalThis.moneyRankingStore;
-        Object.keys(moneyCache).forEach(name => {
-            store ? store.set(name, moneyCache[name]) : moneyranking.set(name, moneyCache[name]);
-        });
-        moneyDirty = false;
-    }
-}, 60000);
+function wealthSnapshot() {
+    const version = moneyranking.stats().writes;
+    if (wealthCache && wealthCache.version === version) return wealthCache;
+    let total = 0;
+    const top = [];
+    moneyranking.forEachEntry((money, name) => {
+        if (!PlayerIdentity.isKey(name) || !Number.isFinite(money)) return;
+        total += money;
+        insertRank(top, name, money);
+    });
+    wealthCache = {version, total, top, rows:top.slice(0, 50), time: Date.now()};
+    return wealthCache;
 }
 
-// 玩家退出时立即保存其数据
+function wealthView(name, live) {
+    const snapshot = wealthSnapshot();
+    if (!PlayerIdentity.isKey(name)) return snapshot;
+    const saved = moneyranking.get(name);
+    if (!Number.isFinite(live) || saved === live) return snapshot;
+    const rows = snapshot.top.filter(item => item.name !== name);
+    insertRank(rows, name, live);
+    return {total:snapshot.total - (Number.isFinite(saved) ? saved : 0) + live,
+        rows:rows.slice(0, 50), time:snapshot.time};
+}
+
+function updateSinglePlayerCache(pl, balance) {
+    // 排名是派生数据；缓存异常不能改变资金操作结果。
+    try {
+        if (!pl || !pl.realName) return;
+        const value = balance === undefined ? Economy.get(pl) : balance;
+        const key = PlayerIdentity.key(pl);
+        if (key && Number.isFinite(value) && moneyranking.get(key) !== value) moneyranking.set(key, value);
+    } catch (e) { logWarn("[Economy] 同步排行榜失败: " + e.message); }
+}
+
 if (__YEST_FIRST_LOAD__) {
-mc.listen("onLeft", (pl) => {
-    CachePool.invalidatePlayerList();
-    if (moneyCache[pl.realName] !== undefined) {
-        const store = globalThis.moneyRankingStore;
-        store ? store.set(pl.realName, moneyCache[pl.realName]) : moneyranking.set(pl.realName, moneyCache[pl.realName]);
-        delete moneyCache[pl.realName];
-    }
-});
+    // 捕获其他插件、命令等外部改动，持久化统一交给 WriteBackStore。
+    setInterval(() => {
+        CachePool.getOnlinePlayers().forEach(pl => updateSinglePlayerCache(pl));
+    }, 30000);
+    mc.listen("onLeft", pl => {
+        CachePool.invalidatePlayerList();
+        updateSinglePlayerCache(pl);
+    });
 }
 // YEssential.js - servers 命令
 if (CachePool.conf("CrossServerTransfer")?.EnabledModule) {
@@ -1009,14 +987,8 @@ mc.listen("onPreJoin", (pl) => {
 })
 }
 
-function getRandomLetter() {
-    return String.fromCharCode(65 + Math.floor(Math.random() * 26));
-}
-
-// 优化的唯一时间戳生成器
-let operationCounter = 0;
 function getUniqueTimestamp() {
-    return `${system.getTimeStr()}-${operationCounter++}`;
+    return system.getTimeStr() + "-" + system.randomUuid();
 }
 
 // moneys指令相关
@@ -1034,8 +1006,6 @@ moneycmd.setCallback((cmd, ori, out, res) => {
     if (!targetPl) return out.error(info + CachePool.lang("money.tr.noonline"));
 
     const coinName = economyCfg.coinName;
-    const history = MoneyHistory.get(targetPl.realName) || {};
-    const timestamp = getUniqueTimestamp();
 
     const logAndNotify = (actionKey, successKey, economyMethod, amount) => {
         if (amount === undefined || amount === null) {
@@ -1047,10 +1017,10 @@ moneycmd.setCallback((cmd, ori, out, res) => {
         if ((economyMethod === 'add' || economyMethod === 'reduce') && amount <= 0) {
             return out.error(info + CachePool.lang("key.not.number"));
         }
-        Economy.execute(targetPl, economyMethod, amount, null, true, true);  // skipLog+skipNotify：下方手动记（含操作员）与通知
+        if (!PlayerIdentity.key(targetPl)) return out.error(PlayerIdentity.unavailable());
+        if (!Economy.admin(targetPl, economyMethod, amount)) return out.error(moneyError());
         const operatorName = ori.player ? ori.player.realName : "控制台";
-        history[timestamp] = `${coinName}${CachePool.lang(actionKey)}${amount} (操作员: ${operatorName})`;
-        MoneyHistory.set(targetPl.realName, history);
+        Logger.add(targetPl.realName, `${coinName}${CachePool.lang(actionKey)}${amount} (操作员: ${operatorName})`);
         out.success(info + CachePool.lang(successKey)
             .replace("${player}", res.player)
             .replace("${coin}", coinName)
@@ -1285,86 +1255,142 @@ function OPMoneyGui(plname){
     })
 }
 
-// --- 1. 核心工具类 (封装底层逻辑) ---
-// --- v2.7.2 添加离线货币缓存管理 ---
+// 已修改：外部余额接口和 JSON 不共享事务。先记录待核对操作，再变更余额。
+// 明确失败可撤销；异常或补偿失败保留记录，重启后也禁止自动重放。
+const Settlement = {
+    path: datapath + "Money/p0-pending.json",
+    pending: null,
+    busy: false,
+    load() {
+        if (this.pending !== null) return this.pending;
+        const records = File.exists(this.path) ? JSON.parse(File.readFrom(this.path)) : {};
+        if (!records || typeof records !== "object" || Array.isArray(records) ||
+            Object.values(records).some(r => !r || !Array.isArray(r.keys) || !r.keys.length))
+            throw new Error("待核对文件格式错误");
+        this.pending = records;
+        return records;
+    },
+    run(keys, kind, details, action) {
+        if (this.busy) return false;
+        this.busy = true;
+        let id;
+        try {
+            // 同时匹配旧姓名与稳定身份，避免改名后重放未核对的结算。
+            const accounts = keys.filter(k => k.startsWith("player:"))
+                .map(k => PlayerIdentity.key(k.slice(7))).filter(Boolean).map(key => "player:" + key);
+            keys = Array.from(new Set(keys.concat(accounts)));
+            const old = this.load();
+            for (const [key, record] of Object.entries(old)) {
+                if (keys.some(k => record.keys.includes(k))) {
+                    logWarn(`[Economy] ${kind} 暂停，存在待核对记录: ${key}`);
+                    return false;
+                }
+            }
+            id = system.randomUuid();
+            const rec = { keys, kind, details, time: system.getTimeStr(), mode: economyCfg.mode };
+            const next = { ...old, [id]: rec };
+            WriteBackStore.writeSnapshot(this.path, next);
+            this.pending = next;
+            const ok = action();
+            if (typeof ok !== "boolean") throw new Error("操作结果不确定");
+            WriteBackStore.writeSnapshot(this.path, old);
+            this.pending = old;
+            if (!ok) logWarn(`[Economy] ${kind} 未完成: ${id}`);
+            return ok;
+        } catch (e) {
+            logError(`[Economy] ${kind} 异常，请核对 p0-pending.json (${id || "读取失败"}): ${e.message || e}`);
+            return false;
+        } finally {
+            this.busy = false;
+        }
+    }
+};
+globalThis.Settlement = Settlement;
+function moneyError() {
+    return info + CachePool.lang("money.settlement.failed");
+}
+function validMoney(type, amount) {
+    return ["set", "add", "reduce"].includes(type) && Number.isSafeInteger(amount) &&
+        amount >= 0 && (economyCfg.isLLMoney || amount <= 2147483647);
+}
+
 const OfflineMoneyCache = {
-    // 读取离线缓存
-    // [perf-fix] 内存缓存：只在首次使用时读盘，之后 load() 直接返回内存对象；
-    // save() 仍然同步写盘（写入很少，保证不丢数据）。
     _mem: null,
-    load: () => {
-        if (OfflineMoneyCache._mem === null) {
-            if (!File.exists(offlineMoneyPath)) {
-                File.writeTo(offlineMoneyPath, JSON.stringify({}));
-            }
-            OfflineMoneyCache._mem = JSON.parse(File.readFrom(offlineMoneyPath));
+    load() {
+        if (this._mem !== null) return this._mem;
+        const obj = File.exists(offlineMoneyPath) ? JSON.parse(File.readFrom(offlineMoneyPath)) : {};
+        if (!obj || typeof obj !== "object" || Array.isArray(obj) ||
+            Object.values(obj).some(list => !Array.isArray(list))) throw new Error("离线队列格式错误");
+        this._mem = Object.assign(Object.create(null), obj);
+        return this._mem;
+    },
+    replace(name, list) {
+        const next = Object.assign(Object.create(null), this.load());
+        if (list.length) next[name] = list;
+        else delete next[name];
+        WriteBackStore.writeSnapshot(offlineMoneyPath, next);
+        this._mem = next;
+    },
+    add(name, type, amount, message, boundKey) {
+        if (!name || !validMoney(type, amount)) return false;
+        try {
+            const op = {type, amount, timestamp: system.getTimeStr(), message};
+            const key = boundKey === undefined ? PlayerIdentity.key(name) : boundKey;
+            if (!PlayerIdentity.isKey(key)) return false;
+            const rows = this.load()[key] || [];
+            this.replace(key, rows.concat(op));
+            return true;
+        } catch (e) {
+            logError(`[Economy] 离线入队失败 (${name}): ${e.message}`);
+            return false;
         }
-        return OfflineMoneyCache._mem;
     },
-    
-    // 保存离线缓存
-    save: (data) => {
-        OfflineMoneyCache._mem = data;
-        File.writeTo(offlineMoneyPath, JSON.stringify(data, null, 2));
+    get(name) {
+        const db = this.load(), key = PlayerIdentity.key(name);
+        return key ? db[key] || [] : [];
     },
-    
-    // 添加离线操作记录
-    add: (playerName, type, amount) => {
-        const cache = OfflineMoneyCache.load();
-        if (!cache[playerName]) {
-            cache[playerName] = [];
+    apply(player) {
+        const name = player.realName, key = PlayerIdentity.key(player);
+        // 只结算明确绑定本账号的队列。旧名队列即使同名也不能自动发放。
+        if (!key) return false;
+        const list = this.load()[key] || [];
+        if (!list.length) return true;
+        // 每批先持久化一条待核对记录。出错时只提交已完成的前缀，禁止跨过失败项。
+        const batch = list.slice(0, 32);
+        const done = [];
+        const committed = Settlement.run(["player:" + name, "player:" + key], "离线结算",
+            {name, key, batch, before: Economy.get(player)}, () => {
+                for (const op of batch) {
+                    if (!op || !validMoney(op.type, op.amount)) break;
+                    if (!Economy.execute(player, op.type, op.amount, "离线期间变动", false, true)) break;
+                    done.push({op, balance: Economy.get(player)});
+                }
+                if (!done.length) return false;
+                if (this.load()[key] !== list) throw new Error("离线队列在结算期间发生变化");
+                this.replace(key, list.slice(done.length));
+                return true;
+            });
+        if (!committed) return false;
+        for (const {op, balance} of done) {
+            try {
+                player.sendText(op.message || EconomyNotify.fmt.system(op.type, op.amount,
+                    economyCfg.coinName, "离线期间变动 | 余额: " + balance));
+            } catch (e) { logWarn(`[Economy] 离线变动通知失败: ${e.message}`); }
         }
-        cache[playerName].push({
-            type: type,
-            amount: amount,
-            timestamp: system.getTimeStr()
-        });
-        OfflineMoneyCache.save(cache);
-    },
-    
-    // 获取玩家的离线操作
-    get: (playerName) => {
-        const cache = OfflineMoneyCache.load();
-        return cache[playerName] || [];
-    },
-    
-    // 清除玩家的离线操作
-    clear: (playerName) => {
-        const cache = OfflineMoneyCache.load();
-        delete cache[playerName];
-        OfflineMoneyCache.save(cache);
-    },
-    
-    // 应用离线操作到在线玩家
-    apply: (player) => {
-        const operations = OfflineMoneyCache.get(player.realName);
-        if (operations.length === 0) return;
-        
-        const coinName = economyCfg.coinName;
-        let totalChange = 0;
-        
-        operations.forEach(op => {
-            Economy.execute(player, op.type, op.amount, "离线期间变动", false, true);  // 记账但不逐条通知（下方有汇总提示）
-            
-            // 计算总变化（用于通知）
-            if (op.type === 'add' || op.type === 'set') {
-                totalChange += op.amount;
-            } else if (op.type === 'reduce') {
-                totalChange -= op.amount;
-            }
-        });
-        
-        // 清除已应用的操作
-        OfflineMoneyCache.clear(player.realName);
-        
-        // 通知玩家
-        if (totalChange !== 0) {
-            const message = totalChange > 0 
-                ? `${info}§a离线期间金币变动 +${totalChange} ${coinName}`
-                : `${info}§c离线期间金币变动 ${totalChange} ${coinName}`;
-            player.tell(message);
+        if (done.length < batch.length) {
+            logWarn("[Economy] 离线结算中断，剩余记录已保留: " + name);
+            return false;
         }
-        
+        if (this.load()[key]?.length) {
+            setTimeout(() => {
+                const online = mc.getPlayer(name);
+                if (!online || PlayerIdentity.key(online) !== key) return;
+                try { if (this.apply(online)) EconomyNotify.apply(online); }
+                catch (e) { logError("[Economy] 离线队列续批失败: " + e.message); }
+            }, 50);
+            return false;
+        }
+        return true;
     }
 };
 
@@ -1380,15 +1406,50 @@ const Economy = {
             : p.getMoney();
     },
     
+    // 在线/离线共用。只在明确拒绝入账时原额退回（含税），异常留待核对。
+    transfer(sender, target, debit, credit, message, expectedKey) {
+        const offline = typeof target === "string";
+        const name = offline ? target : target.realName;
+        const from = sender.realName;
+        const senderKey = PlayerIdentity.key(sender), targetKey = PlayerIdentity.key(target);
+        if (!senderKey || !targetKey || senderKey === targetKey || (expectedKey && expectedKey !== targetKey)) return false;
+        if (!name || from === name || !validMoney("reduce", debit) || !validMoney("add", credit) ||
+            credit <= 0 || credit > debit || (offline && mc.getPlayer(name))) return false;
+        return Settlement.run(["player:" + from, "player:" + name], offline ? "离线转账" : "在线转账",
+            { from, to: name, debit, credit }, () => {
+                const balance = Economy.get(sender);
+                if (!Number.isSafeInteger(balance) || balance < debit) return false;
+                if (!Economy.execute(sender, "reduce", debit, null, true, true)) return false;
+                const paid = offline ? OfflineMoneyCache.add(name, "add", credit, message, targetKey)
+                    : Economy.execute(target, "add", credit, null, true, true);
+                if (paid) return true;
+                if (!Economy.execute(sender, "add", debit, null, true, true))
+                    throw new Error(`退款失败: ${from} ${debit}`);
+                return false;
+            });
+    },
+    admin(target, type, amount) {
+        if (!PlayerIdentity.key(target)) return false;
+        const name = target.realName;
+        return Settlement.run(["player:" + name], "管理员操作", {name, type, amount},
+            () => Economy.execute(target, type, amount, null, true, true));
+    },
+
     // 执行变更操作（自动处理在线/离线）
     // reason: 变动原因（记入 MoneyHistory）；skipLog=true 跳过自动记账（调用方自己记）；
     // skipNotify=true 跳过玩家余额变动提示（调用方自己通知，如转账/管理员操作）
     execute: (playerIdentifier, type, amount, reason, skipLog, skipNotify) => {
+        if (!playerIdentifier || !validMoney(type, amount)) return false;
         // 如果是 Player 对象（在线玩家）
         if (typeof playerIdentifier === 'object' && playerIdentifier.getScore) {
             const p = playerIdentifier;
             const isScore = Economy.isScoreboard();
             const obj = Economy.getObjName();
+            if (type === "add") {
+                const before = Economy.get(p);
+                if (before != null && (!Number.isSafeInteger(before + amount) ||
+                    (isScore && before + amount > 2147483647))) return false;
+            }
             let ok;
             switch (type) {
                 case 'set': ok = isScore ? p.setScore(obj, amount) : p.setMoney(amount); break;
@@ -1397,19 +1458,22 @@ const Economy = {
                 default: return false;
             }
             // 变动成功后：记账（时间为变动发生时刻，余额为变动后的值）+ 通知玩家
-            if (ok !== false && ok !== null && ok !== undefined && amount !== 0) {
-                const bal = Economy.get(p);
-                const cn  = economyCfg.coinName;
+            if (ok !== true) return false;
+            let bal;
+            try { bal = Economy.get(p); updateSinglePlayerCache(p, bal); }
+            catch (e) { logWarn(`[Economy] 读取变动后余额失败: ${e.message}`); }
+            if (amount !== 0 && (!skipLog || !skipNotify)) {
+                const cn = economyCfg.coinName;
                 if (!skipLog) {
                     try {
-                        if (type === 'set') Logger.add(p.realName, `=${amount} ${cn} 设定（${reason || "未注明"}）| 余额: ${bal}`);
-                        else Logger.change(p.realName, type === 'add' ? amount : -amount, reason, bal);
-                    } catch (e) { logger.error(`[Economy] 记账失败: ${e.message}`); }
+                        if (type === 'set') Logger.add(p, `=${amount} ${cn} 设定（${reason || "未注明"}）| 余额: ${bal}`);
+                        else Logger.change(p, type === 'add' ? amount : -amount, reason, bal);
+                    } catch (e) { logError(`[Economy] 记账失败: ${e.message}`); }
                 }
                 if (!skipNotify) {
                     try {
                         EconomyNotify.send(p, EconomyNotify.fmt.system(type, amount, cn, `${reason || "未注明"} | 余额: ${bal}`));
-                    } catch (e) { logger.error(`[Economy] 通知失败: ${e.message}`); }
+                    } catch (e) { logWarn(`[Economy] 通知失败: ${e.message}`); }
                 }
             }
             return ok;
@@ -1424,9 +1488,7 @@ const Economy = {
             return Economy.execute(onlinePlayer, type, amount, reason, skipLog, skipNotify);
         } else {
             // 玩家离线，添加到缓存队列
-            OfflineMoneyCache.add(playerName, type, amount);
-            randomGradientLog(`[Economy] 玩家 ${playerName} 离线，操作已缓存: ${type} ${amount}`);
-            return true; // 返回成功，因为已缓存
+            return OfflineMoneyCache.add(playerName, type, amount);
         }
     }
 };
@@ -1456,10 +1518,11 @@ const EconomyManager = {
         // 扣款成功：记账（时间为变动时刻，余额为变动后的值）+ 通知玩家
         if (ok && amount > 0) {
             const bal = Economy.get(player);
+            updateSinglePlayerCache(player, bal);
             try { Logger.change(playerName, -amount, reason || "消费", bal); }
-            catch (e) { logger.error(`[Economy] 记账失败: ${e.message}`); }
+            catch (e) { logError(`[Economy] 记账失败: ${e.message}`); }
             try { EconomyNotify.send(player, EconomyNotify.fmt.system("reduce", amount, economyCfg.coinName, `${reason || "消费"} | 余额: ${bal}`)); }
-            catch (e) { logger.error(`[Economy] 通知失败: ${e.message}`); }
+            catch (e) { logWarn(`[Economy] 通知失败: ${e.message}`); }
         }
         return ok;
     }
@@ -1478,22 +1541,23 @@ const EconomyNotify = {
     _mem: null,
     _load: () => {
         if (EconomyNotify._mem === null) {
-            if (!File.exists(offlineNotifyPath)) File.writeTo(offlineNotifyPath, "{}");
-            try { EconomyNotify._mem = JSON.parse(File.readFrom(offlineNotifyPath)) || {}; }
-            catch(e) { EconomyNotify._mem = {}; }
+            const json = File.exists(offlineNotifyPath) ? JSON.parse(File.readFrom(offlineNotifyPath)) : {};
+            if (!json || Array.isArray(json) || typeof json !== "object") throw new Error("离线通知格式错误");
+            EconomyNotify._mem = Object.assign(Object.create(null),json);
         }
         return EconomyNotify._mem;
     },
     _save: (data) => {
+        WriteBackStore.writeSnapshot(offlineNotifyPath, data);
         EconomyNotify._mem = data;
-        File.writeTo(offlineNotifyPath, JSON.stringify(data, null, 2));
     },
 
     // ── 将消息存入离线队列 ────────────────────────────────────
     addOffline: (playerName, msg) => {
-        const db = EconomyNotify._load();
-        if (!db[playerName]) db[playerName] = [];
-        db[playerName].push(msg);
+        const db = Object.assign(Object.create(null), EconomyNotify._load());
+        const key = PlayerIdentity.key(playerName);
+        if (!key) return false;
+        db[key] = (db[key] || []).concat(msg);
         EconomyNotify._save(db);
     },
 
@@ -1511,15 +1575,20 @@ const EconomyNotify = {
 
     // ── 玩家上线时统一投递积压通知 ───────────────────────────
     apply: (player) => {
-        const db   = EconomyNotify._load();
-        const msgs = db[player.realName];
-        if (!msgs || msgs.length === 0) return;
-
+        const name = player.realName, key = PlayerIdentity.key(player);
+        const db = EconomyNotify._load();
+        if (!key || !db[key]?.length) return;
         setTimeout(() => {
-            msgs.forEach(msg => player.sendText(msg));
-            delete db[player.realName];
-            EconomyNotify._save(db);
-        }, 1500);   // 稍作延迟，避免和其他上线消息重叠
+            try {
+                const online = mc.getPlayer(name);
+                if (!online || PlayerIdentity.key(online) !== key) return;
+                const next = Object.assign(Object.create(null), EconomyNotify._load());
+                if (!next[key]?.length) return;
+                next[key].forEach(msg => online.sendText(msg));
+                delete next[key];
+                EconomyNotify._save(next);
+            } catch (e) { logWarn("[Economy] 离线通知投递失败: " + e.message); }
+        }, 1500);
     },
 
     // ── 格式化帮助函数（生成统一风格的余额变动提示）────────
@@ -1568,16 +1637,9 @@ if (__YEST_FIRST_LOAD__) {
 mc.listen("onJoin", (pl) => {
     CachePool.invalidatePlayerList();
     try {
-        // ── 1. 排行榜货币缓存 ──
-        updateSinglePlayerCache(pl);
-
         // ── 2. 初始化玩家数据 ──
-        homedata.init(pl.realName, {});
+        PlayerIdentity.bind(pl);
         rtpdata.init(pl.realName, {});
-        // WriteBackStore 没有 .init()，等价替换：key 不存在时才写入默认值
-        if (MoneyHistory.get(pl.realName) === null || MoneyHistory.get(pl.realName) === undefined) {
-            MoneyHistory.set(pl.realName, {});
-        }
 
         // 初始化金币
         if (economyCfg.isLLMoney) {
@@ -1589,24 +1651,47 @@ mc.listen("onJoin", (pl) => {
         }
 
         // ── 3. 离线货币 & 经济通知投递 ──
-        OfflineMoneyCache.apply(pl);
-        EconomyNotify.apply(pl);
+        if (OfflineMoneyCache.apply(pl)) EconomyNotify.apply(pl);
+        updateSinglePlayerCache(pl);
 
     } catch (error) {
-        logger.error(`玩家 ${pl.realName} 加入事件处理失败: ${error.message}`);
+        logError(`[YEssential] 玩家 ${pl.realName} 加入事件处理失败: ${error.message}`);
     }
 });
+}
+// 只在归档块成功校验后裁剪，界面仍读取最近 50 条。旧大文件每次最多拆一块。
+const historyRetry = new Map();
+function saveHistory(key, history) {
+    const entries = Object.entries(history);
+    if (entries.length > 256 && Date.now() >= (historyRetry.get(key) || 0)) {
+        try {
+            const rows = entries.slice(0, Math.min(512, entries.length - 128));
+            const part = { owner: key, entries: rows };
+            const text = JSON.stringify(part);
+            const hash = data.toSHA1(text);
+            if (!/^[a-f0-9]{40}$/i.test(hash)) throw new Error("归档摘要无效");
+            const path = datapath + "Money/history-archive/" + hash.slice(0, 2) + "/" + hash + ".json";
+            if (!File.exists(path)) WriteBackStore.writeSnapshot(path, part);
+            if (File.readFrom(path) !== text) throw new Error("归档校验失败");
+            history = Object.fromEntries(entries.slice(rows.length));
+            historyRetry.delete(key);
+        } catch (e) {
+            historyRetry.set(key, Date.now() + 60000);
+            logError("[Economy] 历史归档失败，保留原记录: " + e.message);
+        }
+    }
+    MoneyHistory.set(key, history);
 }
 const Logger = {
     // 记录历史
     // targetName: 谁的钱变了
     // message: 变动记录内容
     add: (targetName, message) => {
-        let history = MoneyHistory.get(targetName) || {};
-        // 使用时间戳+随机字符防止Key冲突
-        let key = `${system.getTimeStr()}§${getRandomLetter()}`;
-        history[key] = message;
-        MoneyHistory.set(targetName, history);
+        const owner = PlayerIdentity.key(targetName);
+        if (!owner) return;
+        const history = MoneyHistory.get(owner) || {};
+        history[getUniqueTimestamp()] = message;
+        saveHistory(owner, history);
     },
     /**
      * 记一笔经济变动（统一格式：±金额 收入/支出（原因）| 余额: X）
@@ -1644,6 +1729,7 @@ globalThis.Logger           = Logger;
 function openPlayerSelectionGui(pl, title, callback) {
     const onlinePlayers = CachePool.getOnlinePlayers();
     const playerNames = onlinePlayers.map(p => p.realName);
+    const playerKeys = onlinePlayers.map(p => PlayerIdentity.key(p));
     
     const fm = mc.newCustomForm();
     fm.setTitle(title);
@@ -1657,7 +1743,7 @@ function openPlayerSelectionGui(pl, title, callback) {
             return player.tell(info + CachePool.lang("money.tr.noonline"));
         }
         
-        // 找到玩家后，执行回调逻辑
+        if (!playerKeys[data[0]] || playerKeys[data[0]] !== PlayerIdentity.key(target)) return player.tell(PlayerIdentity.unavailable());
         callback(target);
     });
 }
@@ -1670,7 +1756,9 @@ function showUnifiedHistory(viewer, targetName) {
     if (!viewer) return;
     
     const coinName = economyCfg.coinName;
-    const historyData = MoneyHistory.get(targetName) || {};
+    const owner = PlayerIdentity.key(targetName);
+    if (!owner) return viewer.tell(PlayerIdentity.unavailable());
+    const historyData = MoneyHistory.get(owner) || {};
     const entries = Object.entries(historyData);
     const isOP = viewer.isOP();
 
@@ -1739,7 +1827,8 @@ function handleAdminOp(pl, target, opType, actionText, inputLabel) {
         const coinName = economyCfg.coinName;
         
         // 执行经济操作
-        Economy.execute(target, opType, amount, null, true, true);  // skipLog+skipNotify：下方手动记（含操作员）与通知
+        if (!PlayerIdentity.key(target)) return admin.tell(PlayerIdentity.unavailable());
+        if (!Economy.admin(target, opType, amount)) return admin.tell(moneyError());
 
         // 记录日志 (修复了原代码存错人的Bug)
         const logMsg = `${coinName}${actionText}${amount} (操作员: ${admin.realName})`;
@@ -1804,7 +1893,9 @@ function calcTax(amount, balance) {
 function MoneyTransferGui(plname) {
     const pl = mc.getPlayer(plname);
     if (!pl) return;
-    const playerNames = CachePool.getOnlinePlayers().map(p => p.realName);
+    const onlinePlayers = CachePool.getOnlinePlayers();
+    const playerNames = onlinePlayers.map(p => p.realName);
+    const playerKeys = onlinePlayers.map(p => PlayerIdentity.key(p));
     const myBalance = Economy.get(pl);
     const coinName = economyCfg.coinName;
     const { taxTip } = calcTax(0, myBalance);
@@ -1830,6 +1921,8 @@ function MoneyTransferGui(plname) {
                 : CachePool.lang("money.tr.error1")));
         }
 
+        if (!PlayerIdentity.key(player) || !playerKeys[targetIdx] || playerKeys[targetIdx] !== PlayerIdentity.key(target))
+            return player.tell(PlayerIdentity.unavailable());
         const amountStr = inputAmount.trim().toLowerCase();
         const finalAmount = amountStr === "all" 
             ? Economy.get(player) 
@@ -1850,8 +1943,7 @@ function MoneyTransferGui(plname) {
                 : CachePool.lang("money.no.enough")));
         }
 
-        Economy.execute(player, 'reduce', finalAmount, null, true, true);  // skipLog+skipNotify：下方有详细转账记录与通知
-        Economy.execute(target, 'add', actualReceived, null, true, true);
+        if (!Economy.transfer(player, target, finalAmount, actualReceived)) return player.tell(moneyError());
 
         const timeStr = system.getTimeStr();
         const noteMsg = note ? ` ${CachePool.lang("money.tr.beizhu")}: ${note}` : "";
@@ -1909,6 +2001,7 @@ function MoneyTransferOfflineGui(plname) {
 
         const [, rawTarget, rawAmount, note] = data;
         const targetName = (rawTarget || "").trim();
+        if (PlayerIdentity.isKey(targetName)) return player.tell(info + CachePool.lang("money.tr.error1"));
 
         if (!targetName) return player.tell(info + CachePool.lang("money.offline.transfer.no.target"));
         if (targetName === player.realName) return player.tell(info + CachePool.lang("money.offline.transfer.self"));
@@ -1917,6 +2010,8 @@ function MoneyTransferOfflineGui(plname) {
             return player.tell(info + CachePool.lang("money.offline.transfer.target.online"));
         }
 
+        const targetKey = PlayerIdentity.key(targetName);
+        if (!targetKey || !PlayerIdentity.key(player)) return player.tell(PlayerIdentity.unavailable());
         const amountStr = (rawAmount || "").trim().toLowerCase();
         const myBal     = Economy.get(player);
         let   finalAmount;
@@ -1943,7 +2038,7 @@ function MoneyTransferOfflineGui(plname) {
             CachePool.lang("money.offline.transfer.confirm.content")
                 .replace("${target}",   targetName)
                 .replace("${amount}",   finalAmount)
-                .replace("${coin}",     coinName)
+                .split("${coin}").join(coinName)
                 .replace("${tax}",      tax)
                 .replace("${rate}",     confirmedTaxTip)
                 .replace("${received}", actualReceived) +
@@ -1958,8 +2053,9 @@ function MoneyTransferOfflineGui(plname) {
 
             if (Economy.get(pl2) < finalAmount) return pl2.tell(info + CachePool.lang("money.no.enough"));
 
-            Economy.execute(pl2, 'reduce', finalAmount, null, true, true);  // skipLog+skipNotify：下方有详细转账记录与通知
-            OfflineMoneyCache.add(targetName, 'add', actualReceived);
+            if (mc.getPlayer(targetName)) return pl2.tell(info + CachePool.lang("money.offline.transfer.target.online"));
+            const receipt = EconomyNotify.fmt.transferReceiveOffline(pl2.realName, actualReceived, tax, coinName, note);
+            if (!Economy.transfer(pl2, targetName, finalAmount, actualReceived, receipt, targetKey)) return pl2.tell(moneyError());
 
             const timeStr = system.getTimeStr();
             const noteMsg = note ? CachePool.lang("money.offline.transfer.note.suffix").replace("${note}", note) : "";
@@ -1974,10 +2070,6 @@ function MoneyTransferOfflineGui(plname) {
             pl2.sendText(
                 EconomyNotify.fmt.transferSend(targetName, finalAmount, tax, actualReceived, coinName, note) +
                 "\n§7§o" + CachePool.lang("money.offline.transfer.sender.offline.tip") || ""
-            );
-            EconomyNotify.send(
-                targetName,
-                EconomyNotify.fmt.transferReceiveOffline(pl2.realName, actualReceived, tax, coinName, note)
             );
         });
     });
@@ -2009,9 +2101,12 @@ function OPOfflineMoneyGui(plname) {
 
         const [, rawTarget, opIdx, rawAmount, note] = data;
         const targetName = (rawTarget || "").trim();
+        if (PlayerIdentity.isKey(targetName)) return admin.tell(info + CachePool.lang("money.tr.error1"));
 
         if (!targetName) return admin.tell(info + CachePool.lang("money.offline.transfer.no.target"));
 
+        const targetKey = PlayerIdentity.key(targetName);
+        if (!targetKey) return admin.tell(PlayerIdentity.unavailable());
         const opTypeMap = ['add', 'reduce', 'set'];
         const opWordMap = [
             CachePool.lang("money.op.offline.type.add"),
@@ -2046,7 +2141,10 @@ function OPOfflineMoneyGui(plname) {
         admin.sendForm(confirmFm, (adm, btnId) => {
             if (btnId == null || btnId === 1) return adm.tell(info + CachePool.lang("money.op.offline.cancelled"));
 
-            OfflineMoneyCache.add(targetName, opType, amount);
+            if (mc.getPlayer(targetName)) return adm.tell(info + CachePool.lang("money.op.offline.target.online"));
+            const receipt = EconomyNotify.fmt.adminOp(opType, amount, coinName, adm.realName, note);
+            if (PlayerIdentity.key(targetName) !== targetKey) return adm.tell(PlayerIdentity.unavailable());
+            if (!OfflineMoneyCache.add(targetName, opType, amount, receipt, targetKey)) return adm.tell(moneyError());
 
             const timeStr = system.getTimeStr();
             const noteMsg = note ? CachePool.lang("money.offline.transfer.note.suffix").replace("${note}", note) : "";
@@ -2056,11 +2154,6 @@ function OPOfflineMoneyGui(plname) {
                     .replace("${amount}", amount)
                     .replace("${coin}",   coinName)
                     .replace("${admin}",  adm.realName) + noteMsg
-            );
-
-            EconomyNotify.send(
-                targetName,
-                EconomyNotify.fmt.adminOp(opType, amount, coinName, adm.realName, note)
             );
 
             adm.sendText(
@@ -2996,10 +3089,11 @@ function smartMoneyCheck(plname, value, reason) {
     // 扣款成功：记账（时间为变动时刻，余额为变动后的值）+ 通知玩家
     if (ok && value > 0) {
         const bal = Economy.get(pl);
+        updateSinglePlayerCache(pl, bal);
         try { Logger.change(plname, -value, reason || "消费", bal); }
-        catch (e) { logger.error(`[Economy] 记账失败: ${e.message}`); }
+        catch (e) { logError(`[Economy] 记账失败: ${e.message}`); }
         try { EconomyNotify.send(pl, EconomyNotify.fmt.system("reduce", value, economyCfg.coinName, `${reason || "消费"} | 余额: ${bal}`)); }
-        catch (e) { logger.error(`[Economy] 通知失败: ${e.message}`); }
+        catch (e) { logWarn(`[Economy] 通知失败: ${e.message}`); }
     }
     return ok;
 }

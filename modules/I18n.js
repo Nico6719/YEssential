@@ -83,6 +83,8 @@ const defaultLangContent = {
     "money.add.number": "请输入要增加的",
     "money.set.number": "请输入要设置的",
     "money.no.enough": "您的余额不足！",
+    "identity.unavailable": "§c无法确认玩家 XUID，已暂停本次操作。请在身份恢复后重试。",
+    "money.settlement.failed": "§c未能确认结算，请联系管理员核对后再试。",
     "money.tr.error1": "无效的接收方！",
     "money.tr.error2": "不能给自己转账!",
     "money.tr.noonline": "目标玩家离线",
