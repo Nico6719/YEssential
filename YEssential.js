@@ -22,7 +22,7 @@ const pluginpath = _modsRoot + "/YEssential/";
 const datapath = _modsRoot + "/YEssential/data/";
 const NAME = `YEssential`;
 const PluginInfo =`基岩版多功能基础插件`;
-const version = "2.13.9";
+const version = "2.14.0";
 const regversion = version.split(".").map(Number);
 const info = "§l§d[-YEST-] §r§l> ";
 const offlineMoneyPath = datapath+"/Money/offlineMoney.json";
@@ -191,10 +191,10 @@ ll.onUnload(() => {
     try {
         if (globalThis.WriteBackStore) {
             const n = globalThis.WriteBackStore.flushAll();
-            logInfo(`[WriteBackStore] 卸载前成功保存 ${n} 个存储`);
+            logInfo(`卸载前成功保存 ${n} 个存储`);
         }
     } catch (e) {
-        logError(`[WriteBackStore] 卸载前保存失败: ${e.message}`);
+        logError(`卸载前保存失败: ${e.message}`);
     }
 });
 
@@ -2431,7 +2431,6 @@ function showTpaMainMenu(player) {
 
 function showTpaMenu(player, fixedDirection) {
     let cost = CachePool.conf("tpa").cost;
-    let Scoreboard = economyCfg.scoreboard;
     let onlinePlayers = CachePool.getOnlinePlayers().filter(p => p.name !== player.name);
     if (onlinePlayers.length === 0) {
         player.tell(info + CachePool.lang("tpa.noplayer.online"));
@@ -2441,7 +2440,7 @@ function showTpaMenu(player, fixedDirection) {
     form.setTitle(CachePool.lang(fixedDirection === "to" ? "tpa.btn.to" : "tpa.btn.here"));
     let nameList = onlinePlayers.map(p => p.name);
     form.addDropdown(CachePool.lang("tpa.choose.player"), nameList);
-    form.addLabel(CachePool.lang("tpa.cost").replace("${cost}", cost).replace("${Scoreboard}", Scoreboard));
+    form.addLabel(CachePool.lang("tpa.cost").replace("${cost}", cost).replace("${Scoreboard}", economyCfg.coinName));
     const tpaConfig = CachePool.conf("tpa") || {};
     let isDelayEnabled = tpaConfig.isDelayEnabled !== false;
     let maxD = Number(tpaConfig.maxDelay) || 20;

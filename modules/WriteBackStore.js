@@ -141,7 +141,7 @@
                     this._data.set(k, v);
                 }
             } catch (e) {
-                logError(`[WriteBackStore:${this._name}] 加载失败，已停止写入: ${e.message}`);
+                logError(`${this._name} 加载失败，已停止写入: ${e.message}`);
                 throw e;
             }
             this._loaded = true;
@@ -214,7 +214,7 @@
                 this._stats.flushes++;
                 return true;
             } catch (e) {
-                logError(`[WriteBackStore:${this._name}] 保存失败，保留待重试: ${e.message}`);
+                logError(`${this._name} 保存失败，保留待重试: ${e.message}`);
                 return false;
             }
         }
@@ -267,6 +267,6 @@
     };
 
     globalThis.WriteBackStore = WriteBackStore;
-    logInfo("[WriteBackStore] 回写系统初始化完成");
+    logInfo("回写系统初始化完成");
     module.exports = { WriteBackStore };
 })();

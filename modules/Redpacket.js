@@ -85,9 +85,16 @@ module.exports = {
             // 只提交新快照；失败时内存和磁盘都保留原记录。
             commit(id, packet, nextId = this.data.nextId) {
                 const packets = { ...this.data.packets };
-                if (packet) packets[id] = packet;
-                else delete packets[id];
                 const next = { ...this.data, packets, nextId };
+                if (packet && packet.remaining > 0) {
+                    packets[id] = packet;
+                } else {
+                    // 领完或退款后，同一快照移出活动池并归档；历史不参与领取和退款。
+                    const ended = packet || packets[id];
+                    delete packets[id];
+                    const history = Array.isArray(this.data.history) ? this.data.history : [];
+                    next.history = history.slice(-199).concat({ ...ended, remaining: 0 });
+                }
                 WriteBackStore.writeSnapshot(this.path, next);
                 this.data = next;
             },
@@ -282,12 +289,13 @@ module.exports = {
                 remaining: packet.remaining - 1,
                 remainingAmount: packet.remainingAmount - amount,
                 recipients: packet.recipients.concat(pl.realName),
+                receivedAmounts: (packet.receivedAmounts || packet.recipients.map(() => null)).concat(amount),
                 recipientKeys: (packet.recipientKeys || packet.recipients.map(() => null)).concat(identity.key(pl))
             };
             const ok = guard.run(["rp:" + packet.id, "player:" + pl.realName], "领红包",
                 {id: packet.id, name: pl.realName, amount}, () => {
                     if (!_Economy.execute(pl, "add", amount, "领取红包", false, true)) return false;
-                    DB.commit(packet.id, updated.remaining > 0 ? updated : null);
+                    DB.commit(packet.id, updated);
                     return true;
                 });
             if (!ok) return pl.tell(failure());
@@ -369,14 +377,15 @@ module.exports = {
         // ════════════════════════════════════════════════════════
         function cmdHistory(pl) {
             if (!identity.key(pl)) return pl.tell(identity.unavailable());
-            const history = Object.values(DB.allPackets()).filter(p =>
+            const archived = Array.isArray(DB.data.history) ? DB.data.history : [];
+            const history = Object.values(DB.allPackets()).concat(archived).filter(p => p && (
                 (p.senderKey === identity.key(pl)) || claimed(p, pl)
-            );
+            ));
 
             if (history.length === 0)
                 return pl.tell(_info + L("rp.history.empty", "暂无红包历史"));
 
-            history.sort((a, b) => b.createdAt - a.createdAt);
+            history.sort((a, b) => b.createdAt - a.createdAt || b.id - a.id);
 
             const form = mc.newSimpleForm()
                 .setTitle(L("rp.history.title",    "红包历史"))
@@ -390,9 +399,10 @@ module.exports = {
                 const status    = L(p.remaining > 0 ? "rp.history.status.active" : "rp.history.status.ended",
                                     p.remaining > 0 ? "§a进行中" : "§7已结束");
                 const disbursed = p.amount - Math.max(0, p.remainingAmount);
+                const received = isSender ? null : p.receivedAmounts?.[p.recipientKeys.indexOf(identity.key(pl))];
                 const detail    = isSender
                     ? L("rp.history.sent.amount", `已派发: ${disbursed}`).replace("${amount}", disbursed)
-                    : L("rp.history.recv.amount", `已领取`).replace("${amount}", disbursed);
+                    : L("rp.history.recv.amount", "已领取: ${amount}").replace("${amount}", received ?? "—");
 
                 form.addButton(
                     `§l${role}${typeTag} §e${p.sender}的红包\n` +
@@ -443,7 +453,7 @@ module.exports = {
         // 注册指令  /rp
         // ════════════════════════════════════════════════════════
         const rpCmd = mc.newCommand("rp", "红包功能", PermType.Any);
-        rpCmd.setEnum("sub",   ["send", "open", "list", "history"]);
+        rpCmd.setEnum("sub",   ["send", "open", "list", "history", "help"]);
         rpCmd.setEnum("ptype", ["random", "average"]);
 
         rpCmd.mandatory("sub",   ParamType.Enum, "sub");
@@ -467,6 +477,7 @@ module.exports = {
                 case "send":    cmdSend(pl, res.amount, res.count, res.player, res.msg, res.ptype); break;
                 case "open":    cmdOpen(pl);    break;
                 case "list":    cmdList(pl);    break;
+                case "help":    globalThis.showRpHelp(pl); break;
                 case "history": cmdHistory(pl); break;
             }
         });
@@ -476,7 +487,12 @@ module.exports = {
         // 帮助指令  rphelp（聊天栏输入）
         // ════════════════════════════════════════════════════════
         if (_conf.get("RedPacket")?.EnabledModule) {
-            mc.regPlayerCmd("rphelp", L("rp.all.help", "红包帮助"), pl => showRpHelp(pl));
+            const helpCmd = mc.newCommand("rphelp", L("rp.all.help", "红包帮助"), PermType.Any);
+            helpCmd.overload([]);
+            helpCmd.setCallback((cmd, ori) => {
+                if (ori.player) globalThis.showRpHelp(ori.player);
+            });
+            helpCmd.setup();
         }
 
         // ════════════════════════════════════════════════════════
